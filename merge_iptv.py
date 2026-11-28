@@ -208,9 +208,11 @@ def merge_channels(
     result: list[Channel] = []
 
     for ch in channels:
-        if ch.group.strip().lower() in exclude_groups:
+        group_lower = ch.group.strip().lower()
+        if any(eg in group_lower for eg in exclude_groups):
             continue
-        if any(kw and kw in ch.name for kw in exclude_keywords):
+        name_lower = ch.name.lower()
+        if any(kw and kw.lower() in name_lower for kw in exclude_keywords):
             continue
         if ch.url in seen_urls:
             continue

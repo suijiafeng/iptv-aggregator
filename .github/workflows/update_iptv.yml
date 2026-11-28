@@ -12,12 +12,12 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 20
     steps:
-      - name: Random delay for scheduled runs (0-60 min)
+      - name: Random delay for scheduled runs (0-3 min)
         if: github.event_name == 'schedule'
         run: |
-          DELAY=$((RANDOM % 3600))
+          DELAY=$((RANDOM % 180))
           echo "Sleeping ${DELAY}s before starting..."
           sleep "$DELAY"
 
