@@ -127,10 +127,12 @@ def parse_playlist(content: str, default_group: str) -> list[Channel]:
     return parse_txt(content, default_group)
 
 
-def check_stream(url: str, timeout: float, max_latency_ms: int) -> tuple[bool, float]:
-    """检测直播流 URL 连通性与响应耗时，过滤失效或过慢的线路。"""
+def check_stream(
+    url: str, timeout: float, max_latency_ms: int
+) -> tuple[bool, float, str]:
+    """检测直播流 URL 连通性与响应耗时，返回 (是否可用, 耗时ms, 状态标签)。"""
     if not url.startswith(("http://", "https://")):
-        return True, 0.0
+        return True, 0.0, "ok"
     req = urllib.request.Request(
         url,
         method="GET",
@@ -140,14 +142,51 @@ def check_stream(url: str, timeout: float, max_latency_ms: int) -> tuple[bool, f
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if not (200 <= resp.status < 400):
-                return False, float("inf")
-            chunk = resp.read(512)
+                return False, float("inf"), f"http_{resp.status}"
+            chunk = resp.read(1024)
             elapsed_ms = (time.monotonic() - start) * 1000.0
-            if not chunk or elapsed_ms > max_latency_ms:
-                return False, elapsed_ms
-            return True, elapsed_ms
+            if not chunk:
+                return False, elapsed_ms, "empty"
+            head_lower = chunk.lstrip().lower()
+            if head_lower.startswith((b"<!doctype", b"<html", b"<head", b"<script")):
+                return False, elapsed_ms, "html_error"
+            if ".m3u8" in url.lower().split("?", 1)[0] and b"#extm3u" not in head_lower:
+                return False, elapsed_ms, "invalid_m3u8"
+            if elapsed_ms > max_latency_ms:
+                return False, elapsed_ms, "slow"
+            return True, elapsed_ms, "ok"
+    except urllib.error.HTTPError as err:
+        return False, float("inf"), f"http_{err.code}"
     except Exception:
-        return False, float("inf")
+        return False, float("inf"), "error"
+
+
+def load_stream_cache(cache_path: Path) -> dict[str, dict[str, object]]:
+    """读取流地址测速状态缓存。"""
+    if not cache_path.exists():
+        return {}
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_stream_cache(
+    cache_path: Path, cache: dict[str, dict[str, object]], max_age_seconds: float
+) -> None:
+    """清理过期条目并保存流地址测速状态缓存。"""
+    now = time.time()
+    pruned = {
+        url: entry
+        for url, entry in cache.items()
+        if isinstance(entry, dict) and now - float(entry.get("checked_at", 0)) < max_age_seconds
+    }
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(
+        json.dumps(pruned, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
 
 
 def normalize_channel_key(name: str) -> str:
@@ -240,6 +279,7 @@ def main() -> None:
     parser.add_argument("-c", "--config", default="sources.json", help="配置文件路径")
     parser.add_argument("-o", "--output", default="output", help="输出目录")
     parser.add_argument("--check", action="store_true", help="开启流地址连通性检测")
+    parser.add_argument("--no-cache", action="store_true", help="忽略死链缓存，强制全量重测")
     args = parser.parse_args()
 
     config_path = Path(args.config)
@@ -287,18 +327,48 @@ def main() -> None:
         timeout = float(config.get("check_timeout_seconds", 3))
         max_latency_ms = int(config.get("max_latency_ms", 2000))
         workers = int(config.get("check_workers", 30))
+        dead_cache_hours = float(config.get("dead_cache_hours", 72))
+        cache_path = Path(config.get("cache_file", "output/stream_cache.json"))
+        cache: dict[str, dict[str, object]] = (
+            {} if args.no_cache else load_stream_cache(cache_path)
+        )
+        now = time.time()
+        dead_ttl = dead_cache_hours * 3600.0
+
+        to_check: list[Channel] = []
+        skipped_dead = 0
+        for ch in merged:
+            entry = cache.get(ch.url)
+            if (
+                entry
+                and entry.get("status") != "ok"
+                and now - float(entry.get("checked_at", 0)) < dead_ttl
+            ):
+                skipped_dead += 1
+                continue
+            to_check.append(ch)
+
         print(
-            f"[INFO] 开始测速过滤 (并发={workers}, 超时={timeout}s, 耗时上限={max_latency_ms}ms)..."
+            f"[INFO] 开始测速过滤 (待测={len(to_check)}, 死链缓存跳过={skipped_dead}, "
+            f"并发={workers}, 超时={timeout}s, 耗时上限={max_latency_ms}ms)..."
         )
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(
                 pool.map(
-                    lambda ch: check_stream(ch.url, timeout, max_latency_ms), merged
+                    lambda ch: check_stream(ch.url, timeout, max_latency_ms), to_check
                 )
             )
-        passed = [
-            (ch, latency) for ch, (ok, latency) in zip(merged, results) if ok
-        ]
+
+        checked_at = time.time()
+        passed = []
+        for ch, (ok, latency, status) in zip(to_check, results):
+            cache[ch.url] = {"status": status, "checked_at": checked_at}
+            if ok:
+                passed.append((ch, latency))
+
+        if not args.no_cache:
+            save_stream_cache(cache_path, cache, max_age_seconds=dead_ttl * 2)
+
         # 同频道按延迟从低到高排序，仅保留前 max_per_channel 条最快线路
         grouped_by_channel: dict[str, list[tuple[Channel, float]]] = {}
         order_keys: list[str] = []
