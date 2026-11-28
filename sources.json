@@ -9,6 +9,7 @@
   "max_latency_ms": 1500,
   "check_workers": 30,
   "dead_cache_hours": 72,
+  "min_channels_to_write": 50,
   "cache_file": "output/stream_cache.json",
   "exclude_keywords": [
     "测试",

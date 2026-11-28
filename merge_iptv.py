@@ -335,13 +335,17 @@ def main() -> None:
         now = time.time()
         dead_ttl = dead_cache_hours * 3600.0
 
+        # 仅对明确死链做长缓存，避免临时网络抖动导致好源被误跳过
+        permanent_fail_statuses = {"empty", "html_error", "invalid_m3u8"}
         to_check: list[Channel] = []
         skipped_dead = 0
         for ch in merged:
             entry = cache.get(ch.url)
+            status = str(entry.get("status", "")) if entry else ""
+            is_hard_dead = status in permanent_fail_statuses or status.startswith("http_4")
             if (
                 entry
-                and entry.get("status") != "ok"
+                and is_hard_dead
                 and now - float(entry.get("checked_at", 0)) < dead_ttl
             ):
                 skipped_dead += 1
@@ -391,7 +395,15 @@ def main() -> None:
             f"[INFO] 测速并按延迟优选后保留 {len(merged)} 条有效线路 (每频道最多 {max_per_channel} 条)"
         )
 
+    min_channels = int(config.get("min_channels_to_write", 50))
     out_dir = Path(args.output)
+    if (out_dir / "playlist.m3u").exists() and len(merged) < min_channels:
+        print(
+            f"[WARN] 本次有效线路仅 {len(merged)} 条（低于保护阈值 {min_channels}），"
+            "为防止上游异常清空列表，已保留原有输出文件。"
+        )
+        return
+
     write_outputs(merged, config.get("epg_urls", []), out_dir)
     print(f"[DONE] 已生成:\n  - {out_dir / 'playlist.m3u'}\n  - {out_dir / 'playlist.txt'}")
 

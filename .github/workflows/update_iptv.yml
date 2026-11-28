@@ -12,6 +12,7 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 80
     steps:
       - name: Random delay for scheduled runs (0-60 min)
         if: github.event_name == 'schedule'
