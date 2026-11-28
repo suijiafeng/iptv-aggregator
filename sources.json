@@ -1,0 +1,192 @@
+{
+  "epg_urls": [
+    "https://raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/e.xml",
+    "https://epg.112114.xyz/pp.xml",
+    "https://live.fanmingming.com/e.xml"
+  ],
+  "max_sources_per_channel": 10,
+  "check_timeout_seconds": 3,
+  "max_latency_ms": 2000,
+  "check_workers": 30,
+  "exclude_keywords": [
+    "测试",
+    "购物",
+    "广告",
+    "卫视"
+  ],
+  "exclude_groups": [
+    "卫视频道",
+    "北京频道",
+    "上海频道",
+    "天津频道",
+    "重庆频道",
+    "浙江频道",
+    "江苏频道",
+    "吉林频道",
+    "安徽频道",
+    "四川频道",
+    "山东频道",
+    "福建频道",
+    "广东频道",
+    "湖南频道",
+    "江西频道",
+    "湖北频道",
+    "辽宁频道",
+    "山西频道",
+    "黑龙江频道",
+    "河南频道",
+    "河北频道",
+    "内蒙频道",
+    "内蒙古频道",
+    "陕西频道",
+    "甘肃频道",
+    "广西频道",
+    "新疆频道",
+    "海南频道",
+    "宁夏频道",
+    "云南频道",
+    "青海频道",
+    "贵州频道",
+    "西藏频道"
+  ],
+  "allowed_groups": [
+    "china",
+    "hong kong",
+    "macau",
+    "macao",
+    "taiwan",
+    "japan",
+    "usa",
+    "us",
+    "uk",
+    "united states",
+    "united kingdom",
+    "canada",
+    "australia",
+    "new zealand",
+    "ireland",
+    "singapore",
+    "english",
+    "chinese",
+    "cantonese",
+    "japanese",
+    "国内",
+    "央视",
+    "卫视",
+    "地方",
+    "港澳台",
+    "香港",
+    "澳门",
+    "台湾",
+    "日本",
+    "美国",
+    "英国",
+    "英语",
+    "中文",
+    "粤语",
+    "日语"
+  ],
+  "allowed_languages": [
+    "en",
+    "eng",
+    "english",
+    "zh",
+    "zho",
+    "chi",
+    "chinese",
+    "mandarin",
+    "cmn",
+    "yue",
+    "cantonese",
+    "ja",
+    "jpn",
+    "japanese",
+    "中文",
+    "普通话",
+    "国语",
+    "粤语",
+    "英文",
+    "英语",
+    "日语",
+    "日文"
+  ],
+  "sources": [
+    {
+      "name": "CCSH/IPTV 完整版（国内主力）",
+      "url": "https://raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/live.m3u",
+      "default_group": "国内频道",
+      "filter_language": true,
+      "enabled": true
+    },
+    {
+      "name": "CCSH/IPTV 精简版",
+      "url": "https://raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/live_lite.m3u",
+      "default_group": "国内频道",
+      "filter_language": false,
+      "enabled": false
+    },
+    {
+      "name": "ChinaIPTV 自动更新",
+      "url": "https://raw.githubusercontent.com/hujingguang/ChinaIPTV/main/cnTV_AutoUpdate.m3u8",
+      "default_group": "国内频道",
+      "filter_language": false,
+      "enabled": true
+    },
+    {
+      "name": "国内 IPv4 (vbskycn)",
+      "url": "https://live.zbds.top/tv/iptv4.m3u",
+      "default_group": "国内频道",
+      "filter_language": false,
+      "enabled": true
+    },
+    {
+      "name": "香港频道 (iptv-org)",
+      "url": "https://iptv-org.github.io/iptv/countries/hk.m3u",
+      "default_group": "港澳台",
+      "filter_language": false,
+      "enabled": false
+    },
+    {
+      "name": "澳门频道 (iptv-org)",
+      "url": "https://iptv-org.github.io/iptv/countries/mo.m3u",
+      "default_group": "港澳台",
+      "filter_language": false,
+      "enabled": false
+    },
+    {
+      "name": "台湾频道 (iptv-org)",
+      "url": "https://iptv-org.github.io/iptv/countries/tw.m3u",
+      "default_group": "港澳台",
+      "filter_language": false,
+      "enabled": true
+    },
+    {
+      "name": "海外精选 (Free-TV)",
+      "url": "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8",
+      "default_group": "国外台",
+      "filter_language": true,
+      "enabled": true
+    },
+    {
+      "name": "美国频道 (iptv-org)",
+      "url": "https://iptv-org.github.io/iptv/countries/us.m3u",
+      "default_group": "国外台",
+      "filter_language": false,
+      "enabled": true
+    },
+    {
+      "name": "英国频道 (iptv-org)",
+      "url": "https://iptv-org.github.io/iptv/countries/uk.m3u",
+      "default_group": "国外台",
+      "filter_language": false,
+      "enabled": true
+    },
+    {
+      "name": "日本频道 (iptv-org)",
+      "url": "https://iptv-org.github.io/iptv/countries/jp.m3u",
+      "default_group": "国外台",
+      "filter_language": false,
+      "enabled": true
+    }
+  ]
+}
