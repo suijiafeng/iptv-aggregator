@@ -39,6 +39,18 @@ def build_alias_lookup(channel_aliases: dict[str, list[str]] | None) -> dict[str
     return lookup
 
 
+def build_canonical_names(channel_aliases: dict[str, list[str]] | None) -> dict[str, str]:
+    """构建 {标准key: 标准显示名} 映射，用于在输出时统一同频道显示名称。"""
+    mapping: dict[str, str] = {}
+    if not channel_aliases:
+        return mapping
+    for canonical in channel_aliases:
+        canon_key = _basic_channel_key(canonical)
+        if canon_key:
+            mapping[canon_key] = canonical.strip()
+    return mapping
+
+
 def normalize_channel_key(
     name: str, alias_lookup: dict[str, str] | None = None
 ) -> str:

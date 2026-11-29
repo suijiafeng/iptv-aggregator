@@ -9,12 +9,14 @@ from pathlib import Path
 
 from iptv import (
     Channel,
-    apply_grouping_and_filters,
+    apply_grouping,
     build_alias_lookup,
+    build_canonical_names,
     check_streams,
     dedup_by_final_url,
     dedup_channels,
     fetch_text,
+    filter_excluded_channels,
     is_allowed_channel,
     parse_playlist,
     rank_and_select,
@@ -59,34 +61,41 @@ def main() -> None:
     parser.add_argument("-o", "--output", default="output", help="输出目录")
     parser.add_argument("--check", action="store_true", help="开启流地址连通性检测")
     parser.add_argument("--no-cache", action="store_true", help="忽略死链缓存，强制全量重测")
+    parser.add_argument(
+        "--max-latency",
+        type=int,
+        default=None,
+        help="覆盖配置中的 max_latency_ms（毫秒），适用于海外 Actions 机房适当放宽阈值",
+    )
     args = parser.parse_args()
 
     config = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    if args.max_latency is not None:
+        config["max_latency_ms"] = args.max_latency
     exclude_groups = {g.strip().lower() for g in config.get("exclude_groups", [])}
     alias_lookup = build_alias_lookup(config.get("channel_aliases"))
+    canonical_names = build_canonical_names(config.get("channel_aliases"))
     max_per_channel = int(config.get("max_sources_per_channel", 10))
 
     # 1. 拉取解析
     channels = collect_channels(config)
 
-    # 2. 分组与黑名单过滤
-    channels = apply_grouping_and_filters(
+    # 2. 黑名单过滤（测速前剔除无用分类/关键词）
+    channels = filter_excluded_channels(
         channels,
         exclude_keywords=config.get("exclude_keywords", []),
         exclude_groups=exclude_groups,
-        group_mapping=config.get("group_mapping", {}),
-        channel_group_mapping=config.get("channel_group_mapping", {}),
     )
 
-    # 3. 初筛去重（开启测速时先不限单频道条数，待测速排序后再截取）
+    # 3. 原始 URL 去重（开启测速时先不限单频道条数，待测速排序后再截取）
     channels = dedup_channels(
         channels,
         max_per_channel=0 if args.check else max_per_channel,
         alias_lookup=alias_lookup,
     )
-    print(f"[INFO] 分组与去重后剩余 {len(channels)} 条频道")
+    print(f"[INFO] 过滤与初筛去重后剩余 {len(channels)} 条频道")
 
-    # 4. 检测质量 → final_url 二次去重 → 排序并截取最优线路
+    # 4. 检测质量 → final_url 二次去重 → 排序并截取最优线路（最快排最前）
     if args.check and channels:
         checked = check_streams(
             channels, config, alias_lookup=alias_lookup, no_cache=args.no_cache
@@ -95,10 +104,21 @@ def main() -> None:
         if dropped_dup:
             print(f"[INFO] 跳转目标地址 (final_url) 二次去重剔除 {dropped_dup} 条重复线路")
         channels = rank_and_select(
-            checked, max_per_channel=max_per_channel, alias_lookup=alias_lookup
+            checked,
+            max_per_channel=max_per_channel,
+            alias_lookup=alias_lookup,
+            canonical_names=canonical_names,
         )
 
-    # 5. 输出 M3U 与 TXT
+    # 5. 分组归并（对最终有效线路统一归类）
+    channels = apply_grouping(
+        channels,
+        group_mapping=config.get("group_mapping", {}),
+        channel_group_mapping=config.get("channel_group_mapping", {}),
+        exclude_groups=exclude_groups,
+    )
+
+    # 6. 输出 M3U 与 TXT
     min_channels = int(config.get("min_channels_to_write", 50))
     out_dir = Path(args.output)
     if (out_dir / "playlist.m3u").exists() and len(channels) < min_channels:

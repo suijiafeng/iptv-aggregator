@@ -30,7 +30,7 @@ jobs:
           python-version: "3.12"
 
       - name: Fetch, check, and merge IPTV playlists
-        run: python3 merge_iptv.py --check
+        run: python3 merge_iptv.py --check --max-latency 2500
 
       - name: Commit and push updated playlists
         run: |

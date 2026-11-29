@@ -140,14 +140,12 @@ def is_allowed_channel(
     return False
 
 
-def apply_grouping_and_filters(
+def filter_excluded_channels(
     channels: list[Channel],
     exclude_keywords: list[str],
     exclude_groups: set[str],
-    group_mapping: dict[str, list[str]] | None = None,
-    channel_group_mapping: dict[str, list[str]] | None = None,
 ) -> list[Channel]:
-    """执行黑名单过滤并将每个频道归并到规范化分组。"""
+    """测速前先按黑名单关键词与原分组名剔除不需要的频道，避免浪费测速耗时。"""
     result: list[Channel] = []
     for ch in channels:
         group_lower = ch.group.strip().lower()
@@ -156,13 +154,26 @@ def apply_grouping_and_filters(
         name_lower = ch.name.lower()
         if any(kw and kw.lower() in name_lower for kw in exclude_keywords):
             continue
+        result.append(ch)
+    return result
+
+
+def apply_grouping(
+    channels: list[Channel],
+    group_mapping: dict[str, list[str]] | None = None,
+    channel_group_mapping: dict[str, list[str]] | None = None,
+    exclude_groups: set[str] | None = None,
+) -> list[Channel]:
+    """将最终保留的有效频道统一归并到标准分组。"""
+    result: list[Channel] = []
+    for ch in channels:
         if group_mapping is not None or channel_group_mapping is not None:
             ch.group = normalize_group(
                 ch,
                 group_mapping or {},
                 channel_group_mapping=channel_group_mapping,
             )
-            if any(eg in ch.group.lower() for eg in exclude_groups):
+            if exclude_groups and any(eg in ch.group.lower() for eg in exclude_groups):
                 continue
         result.append(ch)
     return result
