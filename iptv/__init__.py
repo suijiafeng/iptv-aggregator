@@ -1,0 +1,43 @@
+"""IPTV 聚合核心包：解析 → 分组 → 去重 → 检测质量 → 排序截取最优线路 → 输出。"""
+
+from .checker import check_stream, check_streams, load_stream_cache, save_stream_cache
+from .dedup import (
+    build_alias_lookup,
+    dedup_by_final_url,
+    dedup_channels,
+    normalize_channel_key,
+)
+from .grouper import (
+    apply_grouping_and_filters,
+    clean_group_name,
+    is_allowed_channel,
+    normalize_group,
+)
+from .models import Channel, CheckResult, extract_quality
+from .parser import fetch_text, parse_m3u, parse_playlist, parse_txt
+from .ranker import rank_and_select
+from .writer import write_outputs
+
+__all__ = [
+    "Channel",
+    "CheckResult",
+    "apply_grouping_and_filters",
+    "build_alias_lookup",
+    "check_stream",
+    "check_streams",
+    "clean_group_name",
+    "dedup_by_final_url",
+    "dedup_channels",
+    "extract_quality",
+    "fetch_text",
+    "is_allowed_channel",
+    "load_stream_cache",
+    "normalize_channel_key",
+    "normalize_group",
+    "parse_m3u",
+    "parse_playlist",
+    "parse_txt",
+    "rank_and_select",
+    "save_stream_cache",
+    "write_outputs",
+]
