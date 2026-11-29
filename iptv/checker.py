@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -14,6 +15,8 @@ from pathlib import Path
 from .dedup import normalize_channel_key
 from .models import USER_AGENT, Channel, CheckResult
 
+AUDIO_EXT_RE = re.compile(r"\.(mp3|aac|ogg|flac|m4a|wav|opus|pls|wma)$", re.I)
+
 PERMANENT_FAIL_STATUSES = {
     "empty",
     "html_error",
@@ -21,10 +24,24 @@ PERMANENT_FAIL_STATUSES = {
     "m3u8_no_segment",
     "m3u8_vod_endlist",
     "tiny_static_video",
+    "audio_only",
     "seg_empty",
     "seg_html_error",
     "seg_tiny_file",
 }
+
+
+def _is_audio_only_url(url: str) -> bool:
+    path = urllib.parse.urlsplit(url).path
+    return bool(AUDIO_EXT_RE.search(path))
+
+
+def _is_audio_only_response(resp: object) -> bool:
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return False
+    ctype = headers.get("Content-Type", "").strip().lower()
+    return ctype.startswith("audio/")
 
 
 def _is_html_error(chunk: bytes) -> bool:
@@ -118,6 +135,9 @@ def _probe_hls_segment(
         except Exception:
             return CheckResult(False, float("inf"), "seg_error")
 
+    if _is_audio_only_url(next_uri):
+        return CheckResult(False, 0.0, "audio_only", final_url=base_url)
+
     seg_req = urllib.request.Request(
         next_uri,
         method="GET",
@@ -128,6 +148,8 @@ def _probe_hls_segment(
         with urllib.request.urlopen(seg_req, timeout=timeout) as resp:
             if not (200 <= resp.status < 400):
                 return CheckResult(False, float("inf"), f"seg_http_{resp.status}")
+            if _is_audio_only_response(resp):
+                return CheckResult(False, float("inf"), "audio_only", final_url=base_url)
             total_bytes = _get_response_total_bytes(resp)
             if total_bytes is not None and total_bytes < 16 * 1024:
                 return CheckResult(False, float("inf"), "seg_tiny_file")
@@ -153,9 +175,11 @@ def _probe_hls_segment(
 
 
 def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
-    """检测直播流 URL 连通性与响应耗时（含 M3U8 二级分片探活与静态占位片拦截）。"""
+    """检测直播流 URL 连通性与响应耗时（含 M3U8 二级分片探活、纯音频拦截与静态占位片拦截）。"""
     if not url.startswith(("http://", "https://")):
         return CheckResult(True, 0.0, "ok", final_url=url)
+    if _is_audio_only_url(url):
+        return CheckResult(False, 0.0, "audio_only", final_url=url)
     is_m3u8_url = ".m3u8" in url.lower().split("?", 1)[0]
     headers = {"User-Agent": USER_AGENT}
     if not is_m3u8_url:
@@ -167,6 +191,8 @@ def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
             if not (200 <= resp.status < 400):
                 return CheckResult(False, float("inf"), f"http_{resp.status}")
             final_url = resp.geturl()
+            if _is_audio_only_url(final_url) or _is_audio_only_response(resp):
+                return CheckResult(False, 0.0, "audio_only", final_url=final_url)
             chunk = resp.read(16384 if is_m3u8_url else 2048)
             elapsed_ms = (time.monotonic() - start) * 1000.0
             if not chunk:

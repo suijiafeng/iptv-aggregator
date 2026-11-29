@@ -80,11 +80,13 @@ def main() -> None:
     # 1. 拉取解析
     channels = collect_channels(config)
 
-    # 2. 黑名单过滤（测速前剔除无用分类/关键词）
+    # 2. 黑名单过滤（测速前剔除无用分类/关键词，含归并后的黑名单分组如地方频道）
     channels = filter_excluded_channels(
         channels,
         exclude_keywords=config.get("exclude_keywords", []),
         exclude_groups=exclude_groups,
+        group_mapping=config.get("group_mapping", {}),
+        channel_group_mapping=config.get("channel_group_mapping", {}),
     )
 
     # 3. 原始 URL 去重（开启测速时先不限单频道条数，待测速排序后再截取）

@@ -6,40 +6,16 @@ import re
 
 from .models import Channel
 
-PROVINCE_ALIASES: list[tuple[str, tuple[str, ...]]] = [
-    ("北京频道", ("北京",)),
-    ("天津频道", ("天津",)),
-    ("上海频道", ("上海",)),
-    ("重庆频道", ("重庆",)),
-    ("河北频道", ("河北",)),
-    ("山西频道", ("山西",)),
-    ("辽宁频道", ("辽宁",)),
-    ("吉林频道", ("吉林",)),
-    ("黑龙江频道", ("黑龙江", "哈尔滨")),
-    ("江苏频道", ("江苏", "南京", "苏州", "无锡", "常州")),
-    ("浙江频道", ("浙江", "杭州", "宁波", "温州", "绍兴", "嘉兴")),
-    ("安徽频道", ("安徽", "合肥")),
-    ("福建频道", ("福建", "福州", "厦门", "泉州")),
-    ("江西频道", ("江西", "南昌")),
-    ("山东频道", ("山东", "济南", "青岛")),
-    ("河南频道", ("河南", "郑州")),
-    ("湖北频道", ("湖北", "武汉")),
-    ("湖南频道", ("湖南", "长沙")),
-    ("广东频道", ("广东", "广州", "深圳", "佛山", "东莞", "珠海", "汕头", "汕尾", "惠州", "中山", "湛江", "茂名", "大湾区")),
-    ("海南频道", ("海南", "海口", "三亚")),
-    ("四川频道", ("四川", "成都")),
-    ("贵州频道", ("贵州", "贵阳")),
-    ("云南频道", ("云南", "昆明")),
-    ("陕西频道", ("陕西", "西安")),
-    ("甘肃频道", ("甘肃", "兰州")),
-    ("青海频道", ("青海", "西宁")),
-    ("内蒙古频道", ("内蒙古", "内蒙", "呼和浩特")),
-    ("广西频道", ("广西", "南宁", "桂林", "柳州")),
-    ("西藏频道", ("西藏", "拉萨")),
-    ("宁夏频道", ("宁夏", "银川")),
-    ("新疆频道", ("新疆", "乌鲁木齐", "兵团")),
-]
-PROVINCE_GROUP_SET = {grp for grp, _ in PROVINCE_ALIASES}
+PROVINCE_KEYWORDS: tuple[str, ...] = (
+    "北京", "天津", "上海", "重庆", "河北", "山西", "辽宁", "吉林", "黑龙江", "哈尔滨",
+    "江苏", "南京", "苏州", "无锡", "常州", "浙江", "杭州", "宁波", "温州", "绍兴", "嘉兴",
+    "安徽", "合肥", "福建", "福州", "厦门", "泉州", "江西", "南昌", "山东", "济南", "青岛",
+    "河南", "郑州", "湖北", "武汉", "湖南", "长沙",
+    "广东", "广州", "深圳", "佛山", "东莞", "珠海", "汕头", "汕尾", "惠州", "中山", "湛江", "茂名",
+    "海南", "海口", "三亚", "四川", "成都", "贵州", "贵阳", "云南", "昆明",
+    "陕西", "西安", "甘肃", "兰州", "青海", "西宁", "内蒙古", "内蒙", "呼和浩特",
+    "广西", "南宁", "桂林", "柳州", "西藏", "拉萨", "宁夏", "银川", "新疆", "乌鲁木齐", "兵团",
+)
 
 
 def clean_group_name(group: str) -> str:
@@ -50,11 +26,8 @@ def clean_group_name(group: str) -> str:
     return cleaned or "未分类"
 
 
-def _match_province_group(text: str) -> str | None:
-    for target, aliases in PROVINCE_ALIASES:
-        if any(alias in text for alias in aliases):
-            return target
-    return None
+def _is_province_text(text: str) -> bool:
+    return any(kw in text for kw in PROVINCE_KEYWORDS)
 
 
 def _matches_any(text_lower: str, patterns: list[str]) -> bool:
@@ -75,18 +48,18 @@ def normalize_group(
     group_mapping: dict[str, list[str]],
     channel_group_mapping: dict[str, list[str]] | None = None,
 ) -> str:
-    """先按原分组名、再按频道名关键词归并到标准分组，并提供省市与未知分组兜底。"""
+    """先按原分组名、再按频道名关键词归并到标准分组，各省市频道统一归入地方频道。"""
     cleaned = clean_group_name(ch.group)
     group_lower = cleaned.lower()
 
-    # 1. 先按原分组名匹配标准分组或省市分组
+    # 1. 先按原分组名匹配标准分组或省市分组（各省市统一归入「地方频道」）
     mapped_by_group: str | None = None
     for target_group, patterns in group_mapping.items():
         if _matches_any(group_lower, patterns):
             mapped_by_group = target_group
             break
-    if mapped_by_group is None:
-        mapped_by_group = _match_province_group(cleaned)
+    if mapped_by_group is None and _is_province_text(cleaned):
+        mapped_by_group = "地方频道"
 
     # 2. 按频道名关键词强制归并核心大类（避免港澳台专属卫视被误划到卫视频道）
     if channel_group_mapping:
@@ -97,18 +70,16 @@ def normalize_group(
             if _matches_any(name_lower, patterns):
                 return target_group
 
-    # 3. 省市兜底：落在地方/未知分组的频道，若频道名带省/主要城市名，则归入对应省市频道
-    if mapped_by_group in (None, "地方频道"):
-        prov = _match_province_group(ch.name)
-        if prov:
-            return prov
+    # 3. 省市兜底：未命中核心大类时，若频道名带省/主要城市名，归入「地方频道」
+    if mapped_by_group is None and _is_province_text(ch.name):
+        return "地方频道"
 
     if mapped_by_group is not None:
         return mapped_by_group
 
     # 4. 最终兜底：未命中的陌生上游分组名不再散落成杂乱分组
-    if cleaned in PROVINCE_GROUP_SET or cleaned == "地方频道":
-        return cleaned
+    if cleaned == "地方频道":
+        return "地方频道"
     if re.search(r"[\u3040-\u30ff]", ch.name) or not re.search(r"[\u4e00-\u9fff]", ch.name):
         return "国际海外"
     return "特色频道"
@@ -144,8 +115,10 @@ def filter_excluded_channels(
     channels: list[Channel],
     exclude_keywords: list[str],
     exclude_groups: set[str],
+    group_mapping: dict[str, list[str]] | None = None,
+    channel_group_mapping: dict[str, list[str]] | None = None,
 ) -> list[Channel]:
-    """测速前先按黑名单关键词与原分组名剔除不需要的频道，避免浪费测速耗时。"""
+    """测速前先按黑名单关键词、原分组名及归并后分组名剔除不需要的频道，避免浪费测速耗时。"""
     result: list[Channel] = []
     for ch in channels:
         group_lower = ch.group.strip().lower()
@@ -154,6 +127,14 @@ def filter_excluded_channels(
         name_lower = ch.name.lower()
         if any(kw and kw.lower() in name_lower for kw in exclude_keywords):
             continue
+        if group_mapping is not None or channel_group_mapping is not None:
+            resolved_group = normalize_group(
+                ch,
+                group_mapping or {},
+                channel_group_mapping=channel_group_mapping,
+            )
+            if any(eg in resolved_group.lower() for eg in exclude_groups):
+                continue
         result.append(ch)
     return result
 
