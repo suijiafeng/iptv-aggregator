@@ -145,8 +145,9 @@ def apply_grouping(
     channel_group_mapping: dict[str, list[str]] | None = None,
     exclude_groups: set[str] | None = None,
 ) -> list[Channel]:
-    """将最终保留的有效频道统一归并到标准分组。"""
+    """将最终保留的有效频道统一归并到标准分组，并确保相同 tvg-id 的多条线路落在同一分组。"""
     result: list[Channel] = []
+    group_by_tvg_id: dict[str, str] = {}
     for ch in channels:
         if group_mapping is not None or channel_group_mapping is not None:
             ch.group = normalize_group(
@@ -156,5 +157,10 @@ def apply_grouping(
             )
             if exclude_groups and any(eg in ch.group.lower() for eg in exclude_groups):
                 continue
+        if ch.tvg_id:
+            if ch.tvg_id in group_by_tvg_id:
+                ch.group = group_by_tvg_id[ch.tvg_id]
+            else:
+                group_by_tvg_id[ch.tvg_id] = ch.group
         result.append(ch)
     return result

@@ -28,12 +28,26 @@ def _quality_score(quality: str) -> int:
     return QUALITY_PRIORITY.get(quality.strip().upper(), QUALITY_PRIORITY.get(quality.strip(), 0))
 
 
+IPTV_ORG_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+\.[a-z]{2}(?:@.*)?$")
+
+
+def _pick_best_tvg_id(key: str, channels: list[Channel]) -> str:
+    """优先选 iptv-org 规范格式 tvg-id（剥离 @画质 后缀），其次选已有 tvg-id，兜底用规范化 key。"""
+    ids = [ch.tvg_id.strip() for ch in channels if ch.tvg_id.strip()]
+    for tid in ids:
+        if IPTV_ORG_ID_RE.match(tid):
+            return tid.split("@", 1)[0]
+    if ids:
+        return ids[0].split("@", 1)[0]
+    return key
+
+
 def _pick_canonical_name(
     key: str,
     channels: list[Channel],
     canonical_names: dict[str, str] | None = None,
 ) -> str:
-    """为同一 key 下的多条线路选出统一的标准显示名。"""
+    """为同一 key 下的多条线路选出统一的标准显示名（清晰度留在 tvg-quality，不混进显示名）。"""
     if canonical_names and key in canonical_names:
         return canonical_names[key]
 
@@ -50,6 +64,9 @@ def _pick_canonical_name(
 
     best = min(channels, key=_name_rank)
     cleaned = BRACKET_META_RE.sub("", best.name).strip()
+    cleaned_no_q = QUALITY_SUFFIX_RE.sub("", cleaned).strip()
+    if cleaned_no_q and cleaned_no_q.lower() != "cctv":
+        cleaned = cleaned_no_q
     return cleaned or best.name
 
 
@@ -58,20 +75,31 @@ def unify_channel_metadata(
     key: str,
     canonical_names: dict[str, str] | None = None,
 ) -> None:
-    """统一同频道多条线路的显示名，并用有台标/EPG ID 的线路补齐缺失项。"""
+    """统一同频道多条线路的 tvg-id、显示名、台标与地区/语言属性，保留每条线路各自的 tvg-quality。"""
     if not channels:
         return
     canon_name = _pick_canonical_name(key, channels, canonical_names=canonical_names)
+    best_tvg_id = _pick_best_tvg_id(key, channels)
     best_logo = next((ch.tvg_logo for ch in channels if ch.tvg_logo), "")
-    best_tvg_id = next((ch.tvg_id for ch in channels if ch.tvg_id), "")
+    best_country = next(
+        (ch.extra_attrs.get("tvg-country", "") for ch in channels if ch.extra_attrs.get("tvg-country")),
+        "",
+    )
+    best_lang = next(
+        (ch.extra_attrs.get("tvg-language", "") for ch in channels if ch.extra_attrs.get("tvg-language")),
+        "",
+    )
 
     for ch in channels:
+        ch.tvg_id = best_tvg_id
         ch.name = canon_name
         ch.tvg_name = canon_name
         if not ch.tvg_logo and best_logo:
             ch.tvg_logo = best_logo
-        if not ch.tvg_id and best_tvg_id:
-            ch.tvg_id = best_tvg_id
+        if best_country:
+            ch.extra_attrs["tvg-country"] = best_country
+        if best_lang:
+            ch.extra_attrs["tvg-language"] = best_lang
 
 
 def rank_and_select(
