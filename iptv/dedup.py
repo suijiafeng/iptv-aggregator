@@ -12,6 +12,17 @@ BRACKET_META_RE = re.compile(r"[\(\[（【][^\)\]）】]*[\)\]）】]")
 CCTV_NUM_RE = re.compile(r"^cctv0*(\d+\+?)(?:(欧洲|美洲)|[\u4e00-\u9fff]+)?$")
 CCTV_CN_RE = re.compile(r"^(?:央视|中央(?:电视台)?)0*(\d+\+?)(?:台|套|频道)?(?:(欧洲|美洲)|[\u4e00-\u9fff]+)?$")
 
+# 常见 IPTV 频道名繁体转简体映射表（零外部依赖）
+_TRAD_TO_SIMP = str.maketrans(
+    "臺衛視電頻鳳劇綜聞資訊東緯來華廣國際亞門灣體樂藝戲動兒愛實紀錄經濟財學語點網無線風雲龍陽漢蘇閩粵贛魯遼陝寧蘭廈萬達開關飛馬鳥魚歡夢麗寶雙傳專業會議場廳園區鎮鄉縣農軍邊遠運連選通進頭頁題類聲聽說讀寫畫書報紙號碼標準藍紅綠黃銀銅鐵鋼長張劉陳楊趙吳鄭孫羅梁謝韓馮蕭鄧許呂盧蔣賈葉閻鐘譚鄒陸顧喬賀賴龔",
+    "台卫视电频凤剧综闻资讯东纬来华广国际亚门湾体乐艺戏动儿爱实纪录经济财学语点网无线风云龙阳汉苏闽粤赣鲁辽陕宁兰厦万达开关飞马鸟鱼欢梦丽宝双传专业会议场厅园区镇乡县农军边远运连选通进头页题类声听说读写画书报纸号码标准蓝红绿黄银铜铁钢长张刘陈杨赵吴郑孙罗梁谢韩冯萧邓许吕卢蒋贾叶阎钟谭邹陆顾乔贺赖龚",
+)
+
+
+def to_simplified(text: str) -> str:
+    """将常见繁体汉字转为简体，用于跨源去重、黑名单与分组匹配。"""
+    return text.translate(_TRAD_TO_SIMP)
+
 
 def _canonicalize_url(url: str) -> str:
     """规范化 URL 用于去重：统一 scheme/host 大小写、去掉默认端口与 fragment、排序 query 参数。"""
@@ -50,8 +61,8 @@ def _merge_channel_metadata(target: Channel, source: Channel) -> None:
 
 
 def _basic_channel_key(name: str) -> str:
-    """基础频道名规范化：NFKC 归一化、去括号、循环去多重清晰度后缀、去空格横杠并统一 CCTV 编号。"""
-    normalized = unicodedata.normalize("NFKC", name.strip())
+    """基础频道名规范化：NFKC 与繁简归一、去括号、循环去多重清晰度后缀、去空格横杠并统一 CCTV 编号。"""
+    normalized = to_simplified(unicodedata.normalize("NFKC", name.strip()))
     no_brackets = BRACKET_META_RE.sub("", normalized).strip()
     stripped = no_brackets
     while True:
@@ -159,6 +170,8 @@ def dedup_by_final_url(
                     existing_res.detected_quality = res.detected_quality
                 if res.speed_kbps > existing_res.speed_kbps:
                     existing_res.speed_kbps = res.speed_kbps
+                if res.stability_streak > existing_res.stability_streak:
+                    existing_res.stability_streak = res.stability_streak
                 dropped += 1
                 continue
             seen_final_urls[dedup_key] = (ch, res)

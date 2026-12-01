@@ -6,6 +6,8 @@ import concurrent.futures
 import hashlib
 import json
 import re
+import shutil
+import subprocess
 import threading
 import time
 import urllib.error
@@ -116,12 +118,7 @@ def _is_html_error(chunk: bytes) -> bool:
     return False
 
 
-def _quality_from_stream_inf(line: str) -> str:
-    """从 HLS #EXT-X-STREAM-INF 的 RESOLUTION 属性提取标准清晰度标签。"""
-    m = HLS_RESOLUTION_RE.search(line)
-    if not m:
-        return ""
-    height = int(m.group(2))
+def _quality_from_height(height: int) -> str:
     if height >= 4320:
         return "8K"
     if height >= 2160:
@@ -131,6 +128,88 @@ def _quality_from_stream_inf(line: str) -> str:
     if height >= 720:
         return "720P"
     return ""
+
+
+def _quality_from_stream_inf(line: str) -> str:
+    """从 HLS #EXT-X-STREAM-INF 的 RESOLUTION 属性提取标准清晰度标签。"""
+    m = HLS_RESOLUTION_RE.search(line)
+    if not m:
+        return ""
+    return _quality_from_height(int(m.group(2)))
+
+
+def probe_stream_with_ffprobe(url: str, timeout: float = 5.0) -> tuple[bool, str]:
+    """用 ffprobe 校验流是否包含真实视频轨并提取真实清晰度标签。返回 (has_video, quality)。"""
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin:
+        return True, ""
+    rw_timeout_us = str(int(max(timeout, 1.0) * 1_000_000))
+    cmd = [
+        ffprobe_bin,
+        "-v",
+        "error",
+        "-rw_timeout",
+        rw_timeout_us,
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,codec_type",
+        "-of",
+        "json",
+        url,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout + 1.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return False, ""
+        payload = json.loads(proc.stdout)
+        streams = payload.get("streams") or []
+        if not streams:
+            return False, ""
+        height = int(streams[0].get("height") or 0)
+        return True, _quality_from_height(height)
+    except Exception:
+        return False, ""
+
+
+def verify_with_ffprobe(
+    candidates: list[tuple[Channel, CheckResult]],
+    workers: int = 8,
+    timeout: float = 5.0,
+) -> list[tuple[Channel, CheckResult]]:
+    """可选增强：对初筛通过的线路并发运行 ffprobe，剔除无视频轨假活并回填真实分辨率。"""
+    if not candidates:
+        return candidates
+    if not shutil.which("ffprobe"):
+        print("[WARN] 未检测到 ffprobe，跳过真实画面/分辨率深度探测")
+        return candidates
+
+    print(f"[INFO] 启动 ffprobe 深度校验 (待检={len(candidates)}, 并发={workers}, 超时={timeout}s)...", flush=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        probes = list(
+            pool.map(
+                lambda item: probe_stream_with_ffprobe(item[1].final_url or item[0].url, timeout),
+                candidates,
+            )
+        )
+
+    kept: list[tuple[Channel, CheckResult]] = []
+    dropped = 0
+    for (ch, res), (has_video, quality) in zip(candidates, probes):
+        if not has_video:
+            dropped += 1
+            continue
+        if quality:
+            res.detected_quality = quality
+        kept.append((ch, res))
+    print(f"[INFO] ffprobe 深度校验完成: 保留 {len(kept)} 条，剔除无视频轨/异常流 {dropped} 条")
+    return kept
 
 
 def _get_response_total_bytes(resp: object) -> int | None:
@@ -526,12 +605,24 @@ def check_streams(
     status_counts: Counter[str] = Counter()
     for ch, res in zip(to_check, results):
         status_counts[res.status] += 1
-        if res.status in DEAD_CACHE_STATUSES:
+        prev_entry = cache.get(ch.url)
+        if res.ok:
+            prev_streak = (
+                int(prev_entry.get("streak", 0))
+                if isinstance(prev_entry, dict) and prev_entry.get("status") == "ok"
+                else 0
+            )
+            res.stability_streak = prev_streak + 1
+            cache[ch.url] = {
+                "status": "ok",
+                "streak": res.stability_streak,
+                "checked_at": checked_at,
+            }
+            passed_raw.append((ch, res))
+        elif res.status in DEAD_CACHE_STATUSES:
             cache[ch.url] = {"status": res.status, "checked_at": checked_at}
         else:
             cache.pop(ch.url, None)
-        if res.ok:
-            passed_raw.append((ch, res))
 
     failed_summary = ", ".join(
         f"{st}={cnt}" for st, cnt in status_counts.most_common(6) if st != "ok"

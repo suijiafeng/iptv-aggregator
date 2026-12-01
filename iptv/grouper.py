@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import re
 
-from .dedup import normalize_channel_key
+from .dedup import normalize_channel_key, to_simplified
 from .models import Channel
+
+DATE_PLACEHOLDER_RE = re.compile(r"^\d{4}[-/年]\d{1,2}[-/月]\d{1,2}(?:[\sT]\d{1,2}:\d{2}(?::\d{2})?)?$")
+RELIGIOUS_EXACT_RE = re.compile(r"^good(?:\s*\d+)?$", re.I)
 
 PROVINCE_KEYWORDS: tuple[str, ...] = (
     "北京", "天津", "上海", "重庆", "河北", "山西", "辽宁", "吉林", "黑龙江", "哈尔滨",
@@ -50,8 +53,9 @@ def normalize_group(
     channel_group_mapping: dict[str, list[str]] | None = None,
 ) -> str:
     """先按原分组名、再按频道名关键词归并到标准分组，各省市频道统一归入地方频道。"""
-    cleaned = clean_group_name(ch.group)
+    cleaned = to_simplified(clean_group_name(ch.group))
     group_lower = cleaned.lower()
+    simp_name = to_simplified(ch.name.strip())
 
     # 1. 先按原分组名匹配标准分组或省市分组（各省市统一归入「地方频道」）
     mapped_by_group: str | None = None
@@ -64,16 +68,20 @@ def normalize_group(
 
     # 2. 按频道名关键词强制归并核心大类（避免港澳台专属卫视被误划到卫视频道，但不阻拦明确的内地省市卫视）
     if channel_group_mapping:
-        name_lower = ch.name.strip().lower()
+        name_lower = simp_name.lower()
         for target_group, patterns in channel_group_mapping.items():
-            if target_group == "卫视频道" and mapped_by_group == "港澳台" and not _is_province_text(ch.name):
+            if target_group == "卫视频道" and mapped_by_group == "港澳台" and not _is_province_text(simp_name):
                 continue
             if _matches_any(name_lower, patterns):
                 return target_group
 
     # 3. 省市兜底：未命中核心大类时，若频道名带内地省/主要城市名，归入「地方频道」（避免被上游默认港澳台分组污染）
-    if (mapped_by_group is None or mapped_by_group == "港澳台") and _is_province_text(ch.name):
+    if (mapped_by_group is None or mapped_by_group == "港澳台") and _is_province_text(simp_name):
         return "地方频道"
+
+    # 4. 纯英文/日文频道名若仅因上游 group 含 China 被划入「地方频道」，改归「国际海外」
+    if mapped_by_group == "地方频道" and not re.search(r"[\u4e00-\u9fff]", simp_name):
+        return "国际海外"
 
     if mapped_by_group is not None:
         return mapped_by_group
@@ -124,14 +132,18 @@ def filter_excluded_channels(
     channel_group_mapping: dict[str, list[str]] | None = None,
 ) -> list[Channel]:
     """测速前先按黑名单关键词、原分组名及归并后分组名剔除不需要的频道，避免浪费测速耗时。"""
-    exclude_group_list = list(exclude_groups)
+    exclude_group_list = [to_simplified(g) for g in exclude_groups]
+    exclude_kw_list = [to_simplified(kw) for kw in exclude_keywords]
     result: list[Channel] = []
     for ch in channels:
-        group_lower = ch.group.strip().lower()
+        raw_name = ch.name.strip()
+        if DATE_PLACEHOLDER_RE.match(raw_name) or RELIGIOUS_EXACT_RE.match(raw_name):
+            continue
+        group_lower = to_simplified(ch.group.strip()).lower()
         if exclude_group_list and _matches_any(group_lower, exclude_group_list):
             continue
-        name_lower = ch.name.lower()
-        if exclude_keywords and _matches_any(name_lower, exclude_keywords):
+        name_lower = to_simplified(raw_name).lower()
+        if exclude_kw_list and _matches_any(name_lower, exclude_kw_list):
             continue
         if group_mapping is not None or channel_group_mapping is not None:
             resolved_group = normalize_group(

@@ -30,6 +30,8 @@ LOW_SPEED_KBPS = 200.0
 LOW_SPEED_PENALTY_MS = 300.0
 MAX_SPEED_BONUS_MS = 120.0
 IPV6_LITERAL_PENALTY_MS = 150.0
+STABILITY_BONUS_PER_STREAK_MS = 10.0
+MAX_STABILITY_BONUS_MS = 100.0
 
 
 def _is_ipv6_literal_url(url: str) -> bool:
@@ -71,9 +73,11 @@ def _pick_canonical_name(
     if canonical_names and key in canonical_names:
         return canonical_names[key]
 
-    # CCTV 标准命名（如 cctv1 -> CCTV1, cctv5+ -> CCTV5+, cctv4k -> CCTV4K）
+    # CCTV / CETV 标准命名（如 cctv1 -> CCTV1, cctv5+ -> CCTV5+, cctv4k -> CCTV4K, cetv3 -> CETV3）
     if re.fullmatch(r"cctv(?:\d+\+?(?:欧洲|美洲)?|[48]k)", key):
         return "CCTV" + key[4:].upper()
+    if re.fullmatch(r"cetv\d+", key):
+        return "CETV" + key[4:]
 
     # 优先选择不带括号与清晰度后缀、且自带台标的最短干净名称
     def _name_rank(ch: Channel) -> tuple[int, int, int, int]:
@@ -138,7 +142,8 @@ def _route_sort_key(
         else:
             speed_adjust = -min(res.speed_kbps / 100.0, MAX_SPEED_BONUS_MS)
     ipv6_penalty = IPV6_LITERAL_PENALTY_MS if (prefer_ipv4 and _is_ipv6_literal_url(ch.url)) else 0.0
-    effective_ms = per_hop_ms - quality_bonus + speed_adjust + ipv6_penalty
+    stability_bonus = min(max(res.stability_streak, 0) * STABILITY_BONUS_PER_STREAK_MS, MAX_STABILITY_BONUS_MS)
+    effective_ms = per_hop_ms - quality_bonus - stability_bonus + speed_adjust + ipv6_penalty
     return (effective_ms, per_hop_ms, res.latency_ms)
 
 

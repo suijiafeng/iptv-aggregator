@@ -1,6 +1,12 @@
 """IPTV 聚合核心包：解析 → 分组 → 去重 → 检测质量 → 排序截取最优线路 → 输出。"""
 
-from .checker import check_stream, check_streams, load_stream_cache, save_stream_cache
+from .checker import (
+    check_stream,
+    check_streams,
+    load_stream_cache,
+    save_stream_cache,
+    verify_with_ffprobe,
+)
 from .dedup import (
     build_alias_lookup,
     build_canonical_names,
@@ -44,5 +50,6 @@ __all__ = [
     "rank_and_select",
     "save_stream_cache",
     "unify_channel_metadata",
+    "verify_with_ffprobe",
     "write_outputs",
 ]

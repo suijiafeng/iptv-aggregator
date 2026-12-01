@@ -12,6 +12,7 @@ from iptv.checker import (
     _open_with_range_fallback,
     _quality_from_stream_inf,
     check_streams,
+    verify_with_ffprobe,
 )
 from iptv.dedup import dedup_by_final_url, dedup_channels, normalize_channel_key
 from iptv.grouper import (
@@ -37,6 +38,8 @@ class DedupOptimizationTests(unittest.TestCase):
         self.assertEqual(normalize_channel_key("体育２"), normalize_channel_key("体育2"))
         self.assertEqual(normalize_channel_key("湖南卫视 超高清"), normalize_channel_key("湖南卫视"))
         self.assertEqual(normalize_channel_key("湖南卫视频道"), normalize_channel_key("湖南卫视"))
+        self.assertEqual(normalize_channel_key("緯來電影台"), normalize_channel_key("纬来电影台"))
+        self.assertEqual(normalize_channel_key("鳳凰中文"), normalize_channel_key("凤凰中文"))
         self.assertEqual(normalize_channel_key("湖南卫视 高清 1080P"), normalize_channel_key("湖南卫视"))
         self.assertEqual(normalize_channel_key("CCTV-4K 超高清"), "cctv4k")
 
@@ -86,7 +89,7 @@ class CheckerOptimizationTests(unittest.TestCase):
         self.assertTrue(_is_html_error(b"Access Denied"))
         self.assertFalse(_is_html_error(bytes(2048)))
 
-    def test_cache_only_persists_hard_dead_statuses(self):
+    def test_cache_persists_hard_dead_and_stability_streak(self):
         channels = [
             Channel("Alive", "https://example.com/alive"),
             Channel("Dead", "https://example.com/dead"),
@@ -99,10 +102,32 @@ class CheckerOptimizationTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             cache_path = Path(tmp) / "cache.json"
-            with patch("iptv.checker.check_stream", side_effect=lambda url, *_: fake_results[url]):
-                check_streams(channels, {"cache_file": str(cache_path)}, alias_lookup={})
-            saved = json.loads(cache_path.read_text(encoding="utf-8"))
-            self.assertEqual(list(saved.keys()), ["https://example.com/dead"])
+            with patch("iptv.checker.check_stream", side_effect=lambda url, *_: CheckResult(
+                fake_results[url].ok, fake_results[url].latency_ms, fake_results[url].status
+            )):
+                first = check_streams(channels, {"cache_file": str(cache_path)}, alias_lookup={})
+                self.assertEqual(first[0][1].stability_streak, 1)
+                saved = json.loads(cache_path.read_text(encoding="utf-8"))
+                self.assertEqual(set(saved.keys()), {"https://example.com/alive", "https://example.com/dead"})
+                self.assertEqual(saved["https://example.com/alive"]["streak"], 1)
+
+                second = check_streams(channels, {"cache_file": str(cache_path)}, alias_lookup={})
+                self.assertEqual(second[0][1].stability_streak, 2)
+
+    def test_verify_with_ffprobe_filters_no_video_and_backfills_resolution(self):
+        c1 = (Channel("Good", "https://example.com/1"), CheckResult(True, 50, "ok"))
+        c2 = (Channel("AudioOnly", "https://example.com/2"), CheckResult(True, 40, "ok"))
+        with (
+            patch("shutil.which", return_value="/usr/bin/ffprobe"),
+            patch(
+                "iptv.checker.probe_stream_with_ffprobe",
+                side_effect=[(True, "1080P"), (False, "")],
+            ),
+        ):
+            verified = verify_with_ffprobe([c1, c2], workers=2)
+        self.assertEqual(len(verified), 1)
+        self.assertEqual(verified[0][0].name, "Good")
+        self.assertEqual(verified[0][1].detected_quality, "1080P")
 
     def test_range_416_retries_without_range_header(self):
         seen_headers = []
@@ -188,9 +213,32 @@ class GrouperOptimizationTests(unittest.TestCase):
         channels = [
             Channel("China FM", "https://example.com/1", "国内"),
             Channel("TFM News", "https://example.com/2", "国内"),
+            Channel("2026-08-27 14:06:22", "https://example.com/3", "央视频道"),
+            Channel("Good", "https://example.com/4", "港澳台"),
+            Channel("Good 2", "https://example.com/5", "港澳台"),
+            Channel("唯心電視", "https://example.com/6", "港澳台"),
         ]
-        filtered = filter_excluded_channels(channels, exclude_keywords=["fm"], exclude_groups=set())
+        filtered = filter_excluded_channels(
+            channels, exclude_keywords=["fm", "唯心"], exclude_groups=set()
+        )
         self.assertEqual([ch.name for ch in filtered], ["TFM News"])
+
+        self.assertEqual(
+            normalize_group(
+                Channel("TV BRICS Chinese", "https://example.com/7", "China"),
+                self.group_mapping,
+                self.channel_group_mapping,
+            ),
+            "国际海外",
+        )
+        self.assertEqual(
+            normalize_group(
+                Channel("大时代", "https://example.com/8", "埋堆堆"),
+                self.group_mapping,
+                self.channel_group_mapping,
+            ),
+            "电影剧场",
+        )
 
         ch_bcp47 = Channel("News", "https://example.com/3", "Other", extra_attrs={"tvg-language": "zh-CN"})
         self.assertTrue(is_allowed_channel(ch_bcp47, allowed_groups=set(), allowed_languages={"zh"}))
@@ -295,6 +343,20 @@ class RankerOptimizationTests(unittest.TestCase):
             prefer_ipv4=False,
         )
         self.assertEqual([ch.url for ch in selected_no_pref], [v6.url, v4.url])
+
+    def test_stability_streak_and_cetv_canonical_name(self):
+        stable = Channel("CETV-3", "https://stable.example/1")
+        fresh = Channel("CETV3", "https://fresh.example/1")
+        selected = rank_and_select(
+            [
+                (fresh, CheckResult(True, 100, "ok", stability_streak=1)),
+                (stable, CheckResult(True, 140, "ok", stability_streak=8)),
+            ],
+            max_per_channel=2,
+        )
+        # stable: 140 - 80 = 60; fresh: 100 - 10 = 90
+        self.assertEqual([ch.url for ch in selected], [stable.url, fresh.url])
+        self.assertEqual(selected[0].name, "CETV3")
 
 
 if __name__ == "__main__":

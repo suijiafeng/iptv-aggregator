@@ -20,6 +20,7 @@ from iptv import (
     is_allowed_channel,
     parse_playlist,
     rank_and_select,
+    verify_with_ffprobe,
     write_outputs,
 )
 from iptv.source_policy import snapshot_warning, stream_url_allowed
@@ -61,6 +62,7 @@ def main() -> None:
     parser.add_argument("-c", "--config", default="sources.json", help="配置文件路径")
     parser.add_argument("-o", "--output", default="output", help="输出目录")
     parser.add_argument("--check", action="store_true", help="开启流地址连通性检测")
+    parser.add_argument("--ffprobe", action="store_true", help="对初筛通过的线路使用 ffprobe 校验真实视频轨与分辨率")
     parser.add_argument("--no-cache", action="store_true", help="忽略死链缓存，强制全量重测")
     parser.add_argument(
         "--max-latency",
@@ -113,6 +115,12 @@ def main() -> None:
         checked, dropped_dup = dedup_by_final_url(checked, alias_lookup=alias_lookup)
         if dropped_dup:
             print(f"[INFO] 跳转目标地址 (final_url) 二次去重剔除 {dropped_dup} 条重复线路")
+        if args.ffprobe or config.get("enable_ffprobe") is True:
+            checked = verify_with_ffprobe(
+                checked,
+                workers=int(config.get("ffprobe_workers", 8)),
+                timeout=float(config.get("ffprobe_timeout_seconds", 5)),
+            )
         channels = rank_and_select(
             checked,
             max_per_channel=max_per_channel,
