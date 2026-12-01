@@ -1,6 +1,6 @@
 {
   "epg_urls": [
-    "https://raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/e.xml",
+    "https://gh-proxy.com/raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/e.xml",
     "https://epg.112114.xyz/pp.xml",
     "https://live.fanmingming.com/e.xml"
   ],
@@ -100,8 +100,8 @@
   "channel_group_mapping": {
     "央视频道": ["cctv", "cgtn", "央视"],
     "少儿动画": ["少儿", "儿童", "动画", "卡通", "动漫", "炫动", "卡酷", "cartoon", "kids"],
-    "电影剧场": ["影院", "电影", "剧场", "电视剧", "影视"],
     "港澳台": ["翡翠", "明珠", "tvb", "viutv", "hoy", "rthk", "港台电视", "无线新闻", "澳视", "凤凰卫视", "凤凰中文", "凤凰资讯", "凤凰香港", "凤凰电影", "香港", "澳门", "东森", "纬来", "中天", "民视", "三立", "华视", "中视", "台视", "公视", "八大", "龙华", "美亚", "星卫"],
+    "电影剧场": ["影院", "电影", "剧场", "电视剧", "影视"],
     "卫视频道": ["卫视"]
   },
   "channel_aliases": {
@@ -184,21 +184,21 @@
   "sources": [
     {
       "name": "CCSH/IPTV 完整版（国内主力）",
-      "url": "https://raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/live.m3u",
+      "url": "https://gh-proxy.com/raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/live.m3u",
       "default_group": "国内频道",
       "filter_language": true,
       "enabled": true
     },
     {
       "name": "CCSH/IPTV 精简版",
-      "url": "https://raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/live_lite.m3u",
+      "url": "https://gh-proxy.com/raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/live_lite.m3u",
       "default_group": "国内频道",
       "filter_language": false,
       "enabled": false
     },
     {
       "name": "ChinaIPTV 自动更新",
-      "url": "https://raw.githubusercontent.com/hujingguang/ChinaIPTV/main/cnTV_AutoUpdate.m3u8",
+      "url": "https://gh-proxy.com/raw.githubusercontent.com/hujingguang/ChinaIPTV/main/cnTV_AutoUpdate.m3u8",
       "default_group": "国内频道",
       "filter_language": false,
       "enabled": true
@@ -212,56 +212,56 @@
     },
     {
       "name": "suxuang/myIPTV IPv4（港澳粤语/国内）",
-      "url": "https://raw.githubusercontent.com/suxuang/myIPTV/main/ipv4.m3u",
+      "url": "https://gh-proxy.com/raw.githubusercontent.com/suxuang/myIPTV/main/ipv4.m3u",
       "default_group": "港澳台",
       "filter_language": true,
       "enabled": true
     },
     {
       "name": "suxuang/myIPTV IPv6（港澳粤语备用）",
-      "url": "https://raw.githubusercontent.com/suxuang/myIPTV/main/ipv6.m3u",
+      "url": "https://gh-proxy.com/raw.githubusercontent.com/suxuang/myIPTV/main/ipv6.m3u",
       "default_group": "港澳台",
       "filter_language": true,
       "enabled": true
     },
     {
       "name": "Guovin/iptv-api 广东聚合（粤语/省市）",
-      "url": "https://raw.githubusercontent.com/Guovin/iptv-api/gd/output/result.m3u",
+      "url": "https://gh-proxy.com/raw.githubusercontent.com/Guovin/iptv-api/gd/output/result.m3u",
       "default_group": "广东频道",
       "filter_language": true,
       "enabled": true
     },
     {
       "name": "香港频道 (iptv-org)",
-      "url": "https://iptv-org.github.io/iptv/countries/hk.m3u",
+      "url": "https://gh-proxy.com/raw.githubusercontent.com/iptv-org/iptv/refs/heads/master/streams/hk.m3u",
       "default_group": "港澳台",
       "filter_language": false,
       "enabled": false
     },
     {
       "name": "澳门频道 (iptv-org)",
-      "url": "https://iptv-org.github.io/iptv/countries/mo.m3u",
+      "url": "https://gh-proxy.com/raw.githubusercontent.com/iptv-org/iptv/refs/heads/master/streams/mo.m3u",
       "default_group": "港澳台",
       "filter_language": false,
       "enabled": false
     },
     {
       "name": "台湾频道 (iptv-org)",
-      "url": "https://iptv-org.github.io/iptv/countries/tw.m3u",
+      "url": "https://gh-proxy.com/raw.githubusercontent.com/iptv-org/iptv/refs/heads/master/streams/tw.m3u",
       "default_group": "港澳台",
       "filter_language": false,
       "enabled": true
     },
     {
       "name": "海外精选 (Free-TV)",
-      "url": "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8",
+      "url": "https://gh-proxy.com/raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8",
       "default_group": "国外台",
       "filter_language": true,
       "enabled": true
     },
     {
       "name": "日本频道 (iptv-org)",
-      "url": "https://iptv-org.github.io/iptv/countries/jp.m3u",
+      "url": "https://gh-proxy.com/raw.githubusercontent.com/iptv-org/iptv/refs/heads/master/streams/jp.m3u",
       "default_group": "国外台",
       "filter_language": false,
       "enabled": true

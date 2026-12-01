@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import urlsplit
 
 from .dedup import BRACKET_META_RE, normalize_channel_key
 from .models import QUALITY_SUFFIX_RE, Channel, CheckResult
@@ -11,6 +12,7 @@ QUALITY_PRIORITY: dict[str, int] = {
     "8K": 6,
     "4K": 5,
     "UHD": 5,
+    "超高清": 5,
     "蓝光": 4,
     "1080P": 3,
     "FHD": 3,
@@ -20,6 +22,9 @@ QUALITY_PRIORITY: dict[str, int] = {
     "HD": 2,
     "高清": 2,
 }
+
+# 每高一级画质给予的等效延迟加分（毫秒）：避免高延迟“假高清”压倒极速流畅源
+QUALITY_LATENCY_BONUS_MS = 80.0
 
 
 def _quality_score(quality: str) -> int:
@@ -64,8 +69,10 @@ def _pick_canonical_name(
 
     best = min(channels, key=_name_rank)
     cleaned = BRACKET_META_RE.sub("", best.name).strip()
-    cleaned_no_q = QUALITY_SUFFIX_RE.sub("", cleaned).strip()
-    if cleaned_no_q and cleaned_no_q.lower() != "cctv":
+    while True:
+        cleaned_no_q = QUALITY_SUFFIX_RE.sub("", cleaned).strip()
+        if cleaned_no_q == cleaned or not cleaned_no_q or cleaned_no_q.lower() == "cctv":
+            break
         cleaned = cleaned_no_q
     return cleaned or best.name
 
@@ -102,16 +109,42 @@ def unify_channel_metadata(
             ch.extra_attrs["tvg-language"] = best_lang
 
 
+def _route_sort_key(item: tuple[Channel, float]) -> tuple[float, float]:
+    """综合延迟与画质打分：画质按等效延迟折算，防止高延迟标题党压倒极速稳定源。"""
+    ch, latency_ms = item
+    effective_ms = latency_ms - _quality_score(ch.quality) * QUALITY_LATENCY_BONUS_MS
+    return (effective_ms, latency_ms)
+
+
+def _select_diverse_routes(items: list[tuple[Channel, float]], limit: int) -> list[Channel]:
+    """按综合排序结果优先覆盖不同 Host 以提升容灾，再用同 Host 备选补足至 limit 条。"""
+    if limit <= 0 or len(items) <= limit:
+        return [ch for ch, _ in items]
+    primary: list[Channel] = []
+    overflow: list[Channel] = []
+    seen_hosts: set[str] = set()
+    for ch, _ in items:
+        host = (urlsplit(ch.url).hostname or "").lower()
+        if host and host not in seen_hosts:
+            seen_hosts.add(host)
+            primary.append(ch)
+        else:
+            overflow.append(ch)
+    return (primary + overflow)[:limit]
+
+
 def rank_and_select(
     candidates: list[tuple[Channel, CheckResult]],
     max_per_channel: int,
     alias_lookup: dict[str, str] | None = None,
     canonical_names: dict[str, str] | None = None,
 ) -> list[Channel]:
-    """在延迟可接受的前提下优先按清晰度（4K/1080P/HD）再按延迟排序，统一元数据并截取最优前 N 条。"""
+    """综合画质与延迟排序，回填真实探测清晰度，统一元数据并按 Host 多样性截取最优前 N 条。"""
     grouped_by_channel: dict[str, list[tuple[Channel, float]]] = {}
     order_keys: list[str] = []
     for ch, res in candidates:
+        if res.detected_quality:
+            ch.quality = res.detected_quality
         key = normalize_channel_key(ch.name, alias_lookup=alias_lookup)
         if key not in grouped_by_channel:
             grouped_by_channel[key] = []
@@ -120,15 +153,10 @@ def rank_and_select(
 
     selected: list[Channel] = []
     for key in order_keys:
-        items = sorted(
-            grouped_by_channel[key],
-            key=lambda item: (-_quality_score(item[0].quality), item[1]),
-        )
+        items = sorted(grouped_by_channel[key], key=_route_sort_key)
         all_group_channels = [ch for ch, _ in items]
         unify_channel_metadata(all_group_channels, key, canonical_names=canonical_names)
-        if max_per_channel > 0:
-            items = items[:max_per_channel]
-        selected.extend(ch for ch, _ in items)
+        selected.extend(_select_diverse_routes(items, max_per_channel))
 
     print(
         f"[INFO] 按画质与延迟优选后保留 {len(selected)} 条有效线路 (每频道最多 {max_per_channel} 条)"

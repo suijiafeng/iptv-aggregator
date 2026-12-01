@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import unicodedata
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .models import QUALITY_SUFFIX_RE, Channel, CheckResult
 
@@ -10,18 +12,63 @@ BRACKET_META_RE = re.compile(r"[\(\[（【][^\)\]）】]*[\)\]）】]")
 CCTV_NUM_RE = re.compile(r"^cctv0*(\d+\+?)(?:(欧洲|美洲)|[\u4e00-\u9fff]+)?$")
 
 
+def _canonicalize_url(url: str) -> str:
+    """规范化 URL 用于去重：统一 scheme/host 大小写、去掉默认端口与 fragment、排序 query 参数。"""
+    raw = url.strip()
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return raw
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        return raw
+    try:
+        port = parsed.port
+    except ValueError:
+        return raw
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    netloc = host if (port is None or default_port) else f"{host}:{port}"
+    query = urlencode(sorted(parse_qsl(parsed.query, keep_blank_values=True))) if parsed.query else ""
+    return urlunsplit((scheme, netloc, parsed.path, query, ""))
+
+
+def _merge_channel_metadata(target: Channel, source: Channel) -> None:
+    """将重复线路上更丰富的元数据补齐到保留线路上，避免先来先得丢台标/EPG/画质。"""
+    if not target.tvg_id and source.tvg_id:
+        target.tvg_id = source.tvg_id
+    if not target.tvg_logo and source.tvg_logo:
+        target.tvg_logo = source.tvg_logo
+    if not target.quality and source.quality:
+        target.quality = source.quality
+    for k, v in source.extra_attrs.items():
+        if k not in target.extra_attrs and v:
+            target.extra_attrs[k] = v
+
+
 def _basic_channel_key(name: str) -> str:
-    """基础频道名规范化：去括号附加说明、去清晰度后缀、去空格横杠并统一 CCTV 编号。"""
-    stripped = BRACKET_META_RE.sub("", name.strip())
-    stripped = QUALITY_SUFFIX_RE.sub("", stripped.strip())
+    """基础频道名规范化：NFKC 归一化、去括号、循环去多重清晰度后缀、去空格横杠并统一 CCTV 编号。"""
+    normalized = unicodedata.normalize("NFKC", name.strip())
+    no_brackets = BRACKET_META_RE.sub("", normalized).strip()
+    stripped = no_brackets
+    while True:
+        candidate = QUALITY_SUFFIX_RE.sub("", stripped).strip()
+        if candidate == stripped:
+            break
+        if re.sub(r"[\s\-_·]+", "", candidate).lower() == "cctv":
+            # 保留 CCTV4K / CCTV8K 的画质标识作为频道名一部分
+            break
+        stripped = candidate
     cleaned = re.sub(r"[\s\-_·]+", "", stripped).lower()
     if cleaned == "cctv":
-        return re.sub(r"[\s\-_·]+", "", BRACKET_META_RE.sub("", name)).lower()
+        return re.sub(r"[\s\-_·]+", "", no_brackets).lower()
     m = CCTV_NUM_RE.match(cleaned)
     if m:
         num, region = m.group(1), m.group(2) or ""
         return f"cctv{num}{region}"
-    return cleaned or name.lower()
+    return cleaned or normalized.lower()
 
 
 def build_alias_lookup(channel_aliases: dict[str, list[str]] | None) -> dict[str, str]:
@@ -66,19 +113,22 @@ def dedup_channels(
     max_per_channel: int = 0,
     alias_lookup: dict[str, str] | None = None,
 ) -> list[Channel]:
-    """按原始 URL 去重；当 max_per_channel > 0 时按规范化频道名限制单频道条数。"""
-    seen_urls: set[str] = set()
+    """按规范化 URL 去重并合并元数据；当 max_per_channel > 0 时按规范化频道名限制单频道条数。"""
+    seen_urls: dict[str, Channel] = {}
     channel_counts: dict[str, int] = {}
     result: list[Channel] = []
 
     for ch in channels:
-        if ch.url in seen_urls:
+        norm_url = _canonicalize_url(ch.url)
+        existing = seen_urls.get(norm_url)
+        if existing is not None:
+            _merge_channel_metadata(existing, ch)
             continue
         key = normalize_channel_key(ch.name, alias_lookup=alias_lookup)
         count = channel_counts.get(key, 0)
         if max_per_channel > 0 and count >= max_per_channel:
             continue
-        seen_urls.add(ch.url)
+        seen_urls[norm_url] = ch
         channel_counts[key] = count + 1
         result.append(ch)
     return result
@@ -86,18 +136,23 @@ def dedup_channels(
 
 def dedup_by_final_url(
     candidates: list[tuple[Channel, CheckResult]],
+    alias_lookup: dict[str, str] | None = None,
 ) -> tuple[list[tuple[Channel, CheckResult]], int]:
-    """测速后按最终跳转地址 (final_url) 二次去重，优先保留延迟更低的一条。"""
+    """测速后按 (频道, 规范化 final_url) 二次去重，优先保留延迟更低的一条并合并元数据。"""
     ordered = sorted(candidates, key=lambda item: item[1].latency_ms)
-    seen_final_urls: set[str] = set()
+    seen_final_urls: dict[tuple[str, str], Channel] = {}
     kept: list[tuple[Channel, CheckResult]] = []
     dropped = 0
 
     for ch, res in ordered:
         if res.final_url:
-            if res.final_url in seen_final_urls:
+            ch_key = normalize_channel_key(ch.name, alias_lookup=alias_lookup)
+            dedup_key = (ch_key, _canonicalize_url(res.final_url))
+            existing = seen_final_urls.get(dedup_key)
+            if existing is not None:
+                _merge_channel_metadata(existing, ch)
                 dropped += 1
                 continue
-            seen_final_urls.add(res.final_url)
+            seen_final_urls[dedup_key] = ch
         kept.append((ch, res))
     return kept, dropped

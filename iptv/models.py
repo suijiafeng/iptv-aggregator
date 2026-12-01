@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 USER_AGENT = "Mozilla/5.0 (compatible; IPTV-Aggregator/1.0)"
 ATTR_RE = re.compile(r'([\w-]+)="([^"]*)"')
 QUALITY_SUFFIX_RE = re.compile(
-    r"(?:[\s\-_]*[\(\[（【]?\s*(8k|4k|uhd|fhd|1080p|1080i|720p|hd|蓝光|超清|高清)\s*[\)\]）】]?)\s*$",
+    r"(?:[\s\-_]*[\(\[（【]?\s*(8k|4k|uhd|fhd|1080p|1080i|720p|hd|蓝光|超高清|超清|高清)\s*[\)\]）】]?)\s*$",
     re.I,
 )
 
@@ -57,3 +57,4 @@ class CheckResult:
     status: str
     final_url: str = ""
     content_hash: str = ""
+    detected_quality: str = ""

@@ -16,10 +16,20 @@ from .dedup import normalize_channel_key
 from .models import USER_AGENT, Channel, CheckResult
 
 AUDIO_EXT_RE = re.compile(r"\.(mp3|aac|ogg|flac|m4a|wav|opus|pls|wma)$", re.I)
+HLS_RESOLUTION_RE = re.compile(r"RESOLUTION\s*=\s*(\d+)x(\d+)", re.I)
+JSON_OBJ_START_RE = re.compile(rb'^\{\s*"')
 
 # Only cache a missing root resource for the full TTL. A child playlist or
 # segment may be temporary, and 403/429 can be specific to the probe network.
 DEAD_CACHE_STATUSES = {"http_404", "http_410"}
+NON_MEDIA_CONTENT_TYPES = (
+    "text/html",
+    "text/plain",
+    "application/json",
+    "application/xml",
+    "text/xml",
+    "image/",
+)
 MAX_HLS_VARIANTS = 3
 MAX_HLS_REQUESTS = 6
 MAX_HLS_DEPTH = 2
@@ -38,9 +48,36 @@ def _is_audio_only_response(resp: object) -> bool:
     return ctype.startswith("audio/")
 
 
+def _is_non_media_response(resp: object) -> bool:
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return False
+    ctype = headers.get("Content-Type", "").strip().lower()
+    return ctype.startswith(NON_MEDIA_CONTENT_TYPES)
+
+
 def _is_html_error(chunk: bytes) -> bool:
     head_lower = chunk.removeprefix(b"\xef\xbb\xbf").lstrip().lower()
-    return head_lower.startswith((b"<!doctype", b"<html", b"<head", b"<script"))
+    if head_lower.startswith((b"<!doctype", b"<html", b"<head", b"<script")):
+        return True
+    return bool(JSON_OBJ_START_RE.match(head_lower))
+
+
+def _quality_from_stream_inf(line: str) -> str:
+    """从 HLS #EXT-X-STREAM-INF 的 RESOLUTION 属性提取标准清晰度标签。"""
+    m = HLS_RESOLUTION_RE.search(line)
+    if not m:
+        return ""
+    height = int(m.group(2))
+    if height >= 4320:
+        return "8K"
+    if height >= 2160:
+        return "4K"
+    if height >= 1080:
+        return "1080P"
+    if height >= 720:
+        return "720P"
+    return ""
 
 
 def _get_response_total_bytes(resp: object) -> int | None:
@@ -60,20 +97,25 @@ def _get_response_total_bytes(resp: object) -> int | None:
     return None
 
 
-def _hls_uris(playlist_text: str, base_url: str) -> tuple[list[str], bool]:
-    """Read variant URIs only after STREAM-INF; otherwise read the first segment."""
+def _hls_uris(playlist_text: str, base_url: str) -> tuple[list[tuple[str, str]], bool]:
+    """Read variant (URI, quality) pairs only after STREAM-INF; otherwise read the first segment."""
     lines = [line.strip().lstrip("\ufeff") for line in playlist_text.splitlines()]
     is_master = any(line.upper().startswith("#EXT-X-STREAM-INF:") for line in lines)
     pending = False
-    uris: list[str] = []
+    pending_quality = ""
+    seen: set[str] = set()
+    uris: list[tuple[str, str]] = []
     for line in lines:
         if line.upper().startswith("#EXT-X-STREAM-INF:"):
             pending = True
+            pending_quality = _quality_from_stream_inf(line)
         elif line and not line.startswith("#") and (pending or not is_master):
             uri = urllib.parse.urljoin(base_url, line)
-            if uri not in uris:
-                uris.append(uri)
+            if uri not in seen:
+                seen.add(uri)
+                uris.append((uri, pending_quality if is_master else ""))
             pending = False
+            pending_quality = ""
             if len(uris) >= (MAX_HLS_VARIANTS if is_master else 1):
                 break
     return uris, is_master
@@ -99,11 +141,15 @@ def _probe_hls_segment(
         remaining = [MAX_HLS_REQUESTS]
 
     failure = CheckResult(False, float("inf"), "hls_request_limit", final_url=base_url)
-    for uri in uris:
+    for uri, variant_quality in uris:
         if remaining[0] == 0:
             break
-        result = _probe_hls_uri(uri, is_master, base_url, timeout, max_latency_ms, depth, remaining)
+        result = _probe_hls_uri(
+            uri, is_master, base_url, timeout, max_latency_ms, depth, remaining
+        )
         if result.ok:
+            if variant_quality and not result.detected_quality:
+                result.detected_quality = variant_quality
             return result
         failure = result
     return failure
@@ -143,12 +189,16 @@ def _probe_hls_uri(
             child = _probe_hls_segment(
                 body, variant_url, timeout, max_latency_ms, depth + 1, remaining
             )
+            total_ms = variant_ms + child.latency_ms
+            if child.ok and total_ms > max_latency_ms:
+                return CheckResult(False, total_ms, "seg_slow", final_url=child.final_url or variant_url)
             return CheckResult(
                 child.ok,
-                variant_ms + child.latency_ms,
+                total_ms,
                 child.status,
                 final_url=child.final_url or variant_url,
                 content_hash=child.content_hash,
+                detected_quality=child.detected_quality,
             )
         except urllib.error.HTTPError as err:
             return CheckResult(False, float("inf"), f"seg_http_{err.code}")
@@ -171,6 +221,8 @@ def _probe_hls_uri(
                 return CheckResult(False, float("inf"), f"seg_http_{resp.status}")
             if _is_audio_only_response(resp):
                 return CheckResult(False, float("inf"), "audio_only", final_url=base_url)
+            if _is_non_media_response(resp):
+                return CheckResult(False, float("inf"), "seg_non_media", final_url=base_url)
             total_bytes = _get_response_total_bytes(resp)
             if total_bytes is not None and total_bytes < 16 * 1024:
                 return CheckResult(False, float("inf"), "seg_tiny_file")
@@ -229,13 +281,19 @@ def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
             if is_hls_body:
                 playlist_text = chunk.decode("utf-8-sig", errors="ignore")
                 seg = _probe_hls_segment(playlist_text, final_url, timeout, max_latency_ms)
+                total_ms = elapsed_ms + seg.latency_ms
+                if seg.ok and total_ms > max_latency_ms:
+                    return CheckResult(False, total_ms, "slow", final_url=seg.final_url or final_url)
                 return CheckResult(
                     seg.ok,
-                    elapsed_ms + seg.latency_ms,
+                    total_ms,
                     seg.status,
                     final_url=seg.final_url or final_url,
                     content_hash=seg.content_hash,
+                    detected_quality=seg.detected_quality,
                 )
+            if _is_non_media_response(resp):
+                return CheckResult(False, elapsed_ms, "non_media", final_url=final_url)
             total_bytes = _get_response_total_bytes(resp)
             if total_bytes is not None and total_bytes < 512 * 1024:
                 return CheckResult(False, elapsed_ms, "tiny_static_video", final_url=final_url)
@@ -351,15 +409,16 @@ def check_streams(
     checked_at = time.time()
     passed_raw: list[tuple[Channel, CheckResult]] = []
     for ch, res in zip(to_check, results):
-        cache[ch.url] = {"status": res.status, "checked_at": checked_at}
+        if res.status in DEAD_CACHE_STATUSES:
+            cache[ch.url] = {"status": res.status, "checked_at": checked_at}
+        else:
+            cache.pop(ch.url, None)
         if res.ok:
             passed_raw.append((ch, res))
 
     kept, dropped = filter_placeholder_collisions(
         passed_raw, threshold=collision_threshold, alias_lookup=alias_lookup
     )
-    for ch in dropped:
-        cache[ch.url] = {"status": "placeholder_collision", "checked_at": checked_at}
     if dropped:
         print(
             f"[INFO] 同片指纹碰撞检测剔除 {len(dropped)} 条疑似公共停播/占位短视频线路"

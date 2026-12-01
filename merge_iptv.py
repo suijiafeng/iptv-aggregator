@@ -110,7 +110,7 @@ def main() -> None:
         checked = check_streams(
             channels, config, alias_lookup=alias_lookup, no_cache=args.no_cache
         )
-        checked, dropped_dup = dedup_by_final_url(checked)
+        checked, dropped_dup = dedup_by_final_url(checked, alias_lookup=alias_lookup)
         if dropped_dup:
             print(f"[INFO] 跳转目标地址 (final_url) 二次去重剔除 {dropped_dup} 条重复线路")
         channels = rank_and_select(

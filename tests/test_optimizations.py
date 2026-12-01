@@ -1,0 +1,178 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from iptv.checker import _is_html_error, _quality_from_stream_inf, check_streams
+from iptv.dedup import dedup_by_final_url, dedup_channels, normalize_channel_key
+from iptv.grouper import (
+    apply_grouping,
+    filter_excluded_channels,
+    is_allowed_channel,
+    normalize_group,
+)
+from iptv.models import Channel, CheckResult
+from iptv.ranker import rank_and_select
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class DedupOptimizationTests(unittest.TestCase):
+    def test_nfkc_and_stacked_quality_suffixes(self):
+        self.assertEqual(normalize_channel_key("CCTV１"), "cctv1")
+        self.assertEqual(normalize_channel_key("体育２"), normalize_channel_key("体育2"))
+        self.assertEqual(normalize_channel_key("湖南卫视 超高清"), normalize_channel_key("湖南卫视"))
+        self.assertEqual(normalize_channel_key("湖南卫视 高清 1080P"), normalize_channel_key("湖南卫视"))
+        self.assertEqual(normalize_channel_key("CCTV-4K 超高清"), "cctv4k")
+
+    def test_url_canonicalization_merges_metadata(self):
+        ch1 = Channel("CCTV1", "HTTP://Example.COM:80/live.m3u8?b=2&a=1#frag")
+        ch2 = Channel(
+            "CCTV1",
+            "http://example.com/live.m3u8?a=1&b=2",
+            tvg_id="CCTV1.cn",
+            tvg_logo="https://logo.example/cctv1.png",
+            quality="1080P",
+        )
+        deduped = dedup_channels([ch1, ch2])
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0].tvg_id, "CCTV1.cn")
+        self.assertEqual(deduped[0].tvg_logo, "https://logo.example/cctv1.png")
+        self.assertEqual(deduped[0].quality, "1080P")
+
+    def test_dedup_by_final_url_is_scoped_per_channel(self):
+        a1 = Channel("CCTV1", "https://a.example/1")
+        a2 = Channel("CCTV1", "https://b.example/1", tvg_logo="https://logo.example/1.png")
+        b1 = Channel("CCTV2", "https://c.example/2")
+        kept, dropped = dedup_by_final_url(
+            [
+                (a1, CheckResult(True, 50, "ok", final_url="https://cdn.example/same.m3u8")),
+                (a2, CheckResult(True, 100, "ok", final_url="https://cdn.example/same.m3u8")),
+                (b1, CheckResult(True, 80, "ok", final_url="https://cdn.example/same.m3u8")),
+            ]
+        )
+        self.assertEqual(dropped, 1)
+        self.assertEqual([ch.name for ch, _ in kept], ["CCTV1", "CCTV2"])
+        self.assertEqual(kept[0][0].tvg_logo, "https://logo.example/1.png")
+
+
+class CheckerOptimizationTests(unittest.TestCase):
+    def test_hls_resolution_extraction_and_json_error_detection(self):
+        self.assertEqual(
+            _quality_from_stream_inf("#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080"),
+            "1080P",
+        )
+        self.assertEqual(
+            _quality_from_stream_inf("#EXT-X-STREAM-INF:BANDWIDTH=15000000,RESOLUTION=3840x2160"),
+            "4K",
+        )
+        self.assertTrue(_is_html_error(b'{"code": 403, "msg": "forbidden"}'))
+        self.assertFalse(_is_html_error(bytes(2048)))
+
+    def test_cache_only_persists_hard_dead_statuses(self):
+        channels = [
+            Channel("Alive", "https://example.com/alive"),
+            Channel("Dead", "https://example.com/dead"),
+            Channel("Slow", "https://example.com/slow"),
+        ]
+        fake_results = {
+            "https://example.com/alive": CheckResult(True, 50, "ok"),
+            "https://example.com/dead": CheckResult(False, float("inf"), "http_404"),
+            "https://example.com/slow": CheckResult(False, 2500, "slow"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "cache.json"
+            with patch("iptv.checker.check_stream", side_effect=lambda url, *_: fake_results[url]):
+                check_streams(channels, {"cache_file": str(cache_path)}, alias_lookup={})
+            saved = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(list(saved.keys()), ["https://example.com/dead"])
+
+
+class GrouperOptimizationTests(unittest.TestCase):
+    def setUp(self):
+        self.config = json.loads((ROOT / "sources.json").read_text(encoding="utf-8"))
+        self.group_mapping = self.config["group_mapping"]
+        self.channel_group_mapping = self.config["channel_group_mapping"]
+
+    def test_phoenix_movie_and_mainland_channels_from_hk_default_group(self):
+        self.assertEqual(
+            normalize_group(
+                Channel("凤凰电影", "https://example.com/1", "电影"),
+                self.group_mapping,
+                self.channel_group_mapping,
+            ),
+            "港澳台",
+        )
+        self.assertEqual(
+            normalize_group(
+                Channel("浙江卫视", "https://example.com/2", "港澳台"),
+                self.group_mapping,
+                self.channel_group_mapping,
+            ),
+            "卫视频道",
+        )
+        self.assertEqual(
+            normalize_group(
+                Channel("广东珠江", "https://example.com/3", "港澳台"),
+                self.group_mapping,
+                self.channel_group_mapping,
+            ),
+            "地方频道",
+        )
+
+    def test_word_boundary_exclude_and_bcp47_language(self):
+        channels = [
+            Channel("China FM", "https://example.com/1", "国内"),
+            Channel("TFM News", "https://example.com/2", "国内"),
+        ]
+        filtered = filter_excluded_channels(channels, exclude_keywords=["fm"], exclude_groups=set())
+        self.assertEqual([ch.name for ch in filtered], ["TFM News"])
+
+        ch_bcp47 = Channel("News", "https://example.com/3", "Other", extra_attrs={"tvg-language": "zh-CN"})
+        self.assertTrue(is_allowed_channel(ch_bcp47, allowed_groups=set(), allowed_languages={"zh"}))
+
+    def test_apply_grouping_uses_majority_vote_for_tvg_id(self):
+        routes = [
+            Channel("测试台", "https://example.com/1", "港澳台", tvg_id="test.cn"),
+            Channel("测试台", "https://example.com/2", "特色频道", tvg_id="test.cn"),
+            Channel("测试台", "https://example.com/3", "特色频道", tvg_id="test.cn"),
+        ]
+        grouped = apply_grouping(routes, group_mapping=self.group_mapping)
+        self.assertEqual([ch.group for ch in grouped], ["特色频道", "特色频道", "特色频道"])
+
+
+class RankerOptimizationTests(unittest.TestCase):
+    def test_balanced_latency_and_quality_plus_detected_quality_backfill(self):
+        slow_hd = Channel("CCTV1", "https://a.example/1", quality="高清")
+        fast_plain = Channel("CCTV1", "https://b.example/1", quality="")
+        fast_detected = Channel("CCTV1", "https://c.example/1", quality="")
+        selected = rank_and_select(
+            [
+                (slow_hd, CheckResult(True, 1400, "ok")),
+                (fast_plain, CheckResult(True, 80, "ok")),
+                (fast_detected, CheckResult(True, 150, "ok", detected_quality="1080P")),
+            ],
+            max_per_channel=3,
+        )
+        # fast_detected: 150 - 3*80 = -90; fast_plain: 80; slow_hd: 1400 - 2*80 = 1240
+        self.assertEqual([ch.url for ch in selected], [fast_detected.url, fast_plain.url, slow_hd.url])
+        self.assertEqual(selected[0].quality, "1080P")
+
+    def test_host_diversity_in_top_n(self):
+        routes = [
+            (Channel("CCTV1", "https://host1.example/a"), CheckResult(True, 50, "ok")),
+            (Channel("CCTV1", "https://host1.example/b"), CheckResult(True, 60, "ok")),
+            (Channel("CCTV1", "https://host1.example/c"), CheckResult(True, 70, "ok")),
+            (Channel("CCTV1", "https://host2.example/a"), CheckResult(True, 120, "ok")),
+            (Channel("CCTV1", "https://host3.example/a"), CheckResult(True, 130, "ok")),
+        ]
+        selected = rank_and_select(routes, max_per_channel=3)
+        self.assertEqual(
+            [ch.url for ch in selected],
+            ["https://host1.example/a", "https://host2.example/a", "https://host3.example/a"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

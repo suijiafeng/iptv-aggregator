@@ -61,17 +61,17 @@ def normalize_group(
     if mapped_by_group is None and _is_province_text(cleaned):
         mapped_by_group = "地方频道"
 
-    # 2. 按频道名关键词强制归并核心大类（避免港澳台专属卫视被误划到卫视频道）
+    # 2. 按频道名关键词强制归并核心大类（避免港澳台专属卫视被误划到卫视频道，但不阻拦明确的内地省市卫视）
     if channel_group_mapping:
         name_lower = ch.name.strip().lower()
         for target_group, patterns in channel_group_mapping.items():
-            if target_group == "卫视频道" and mapped_by_group == "港澳台":
+            if target_group == "卫视频道" and mapped_by_group == "港澳台" and not _is_province_text(ch.name):
                 continue
             if _matches_any(name_lower, patterns):
                 return target_group
 
-    # 3. 省市兜底：未命中核心大类时，若频道名带省/主要城市名，归入「地方频道」
-    if mapped_by_group is None and _is_province_text(ch.name):
+    # 3. 省市兜底：未命中核心大类时，若频道名带内地省/主要城市名，归入「地方频道」（避免被上游默认港澳台分组污染）
+    if (mapped_by_group is None or mapped_by_group == "港澳台") and _is_province_text(ch.name):
         return "地方频道"
 
     if mapped_by_group is not None:
@@ -93,7 +93,11 @@ def is_allowed_channel(
     """判断频道是否属于允许的语言或地区分组。"""
     lang = ch.extra_attrs.get("tvg-language", "").strip().lower()
     if lang:
-        tokens = {t.strip() for t in re.split(r"[,;/|\s]+", lang) if t.strip()}
+        raw_tokens = [t.strip() for t in re.split(r"[,;/|\s]+", lang) if t.strip()]
+        tokens = set(raw_tokens)
+        for t in raw_tokens:
+            if "-" in t:
+                tokens.add(t.split("-", 1)[0])
         return bool(tokens & allowed_languages)
 
     group_lower = ch.group.strip().lower()
@@ -119,13 +123,14 @@ def filter_excluded_channels(
     channel_group_mapping: dict[str, list[str]] | None = None,
 ) -> list[Channel]:
     """测速前先按黑名单关键词、原分组名及归并后分组名剔除不需要的频道，避免浪费测速耗时。"""
+    exclude_group_list = list(exclude_groups)
     result: list[Channel] = []
     for ch in channels:
         group_lower = ch.group.strip().lower()
-        if any(eg in group_lower for eg in exclude_groups):
+        if exclude_group_list and _matches_any(group_lower, exclude_group_list):
             continue
         name_lower = ch.name.lower()
-        if any(kw and kw.lower() in name_lower for kw in exclude_keywords):
+        if exclude_keywords and _matches_any(name_lower, exclude_keywords):
             continue
         if group_mapping is not None or channel_group_mapping is not None:
             resolved_group = normalize_group(
@@ -133,7 +138,7 @@ def filter_excluded_channels(
                 group_mapping or {},
                 channel_group_mapping=channel_group_mapping,
             )
-            if any(eg in resolved_group.lower() for eg in exclude_groups):
+            if exclude_group_list and _matches_any(resolved_group.lower(), exclude_group_list):
                 continue
         result.append(ch)
     return result
@@ -145,9 +150,10 @@ def apply_grouping(
     channel_group_mapping: dict[str, list[str]] | None = None,
     exclude_groups: set[str] | None = None,
 ) -> list[Channel]:
-    """将最终保留的有效频道统一归并到标准分组，并确保相同 tvg-id 的多条线路落在同一分组。"""
+    """将最终保留的有效频道统一归并到标准分组，并按多数表决确保相同 tvg-id 的多条线路落在同一分组。"""
+    exclude_group_list = list(exclude_groups) if exclude_groups else []
     result: list[Channel] = []
-    group_by_tvg_id: dict[str, str] = {}
+    votes_by_tvg_id: dict[str, dict[str, int]] = {}
     for ch in channels:
         if group_mapping is not None or channel_group_mapping is not None:
             ch.group = normalize_group(
@@ -155,12 +161,18 @@ def apply_grouping(
                 group_mapping or {},
                 channel_group_mapping=channel_group_mapping,
             )
-            if exclude_groups and any(eg in ch.group.lower() for eg in exclude_groups):
+            if exclude_group_list and _matches_any(ch.group.lower(), exclude_group_list):
                 continue
         if ch.tvg_id:
-            if ch.tvg_id in group_by_tvg_id:
-                ch.group = group_by_tvg_id[ch.tvg_id]
-            else:
-                group_by_tvg_id[ch.tvg_id] = ch.group
+            counts = votes_by_tvg_id.setdefault(ch.tvg_id, {})
+            counts[ch.group] = counts.get(ch.group, 0) + 1
         result.append(ch)
+
+    winning_group: dict[str, str] = {
+        tid: max(counts.items(), key=lambda item: item[1])[0]
+        for tid, counts in votes_by_tvg_id.items()
+    }
+    for ch in result:
+        if ch.tvg_id and ch.tvg_id in winning_group:
+            ch.group = winning_group[ch.tvg_id]
     return result
