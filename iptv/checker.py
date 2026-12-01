@@ -6,16 +6,19 @@ import concurrent.futures
 import hashlib
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from pathlib import Path
 
 from .dedup import normalize_channel_key
 from .models import USER_AGENT, Channel, CheckResult
 
 AUDIO_EXT_RE = re.compile(r"\.(mp3|aac|ogg|flac|m4a|wav|opus|pls|wma)$", re.I)
+STATIC_VOD_EXT_RE = re.compile(r"\.(mp4|mkv|avi|mov|wmv|webm)$", re.I)
 HLS_RESOLUTION_RE = re.compile(r"RESOLUTION\s*=\s*(\d+)x(\d+)", re.I)
 JSON_OBJ_START_RE = re.compile(rb'^\{\s*"')
 
@@ -33,7 +36,7 @@ NON_MEDIA_CONTENT_TYPES = (
 MAX_HLS_VARIANTS = 3
 MAX_HLS_REQUESTS = 6
 MAX_HLS_DEPTH = 2
-MEDIA_PROBE_BYTES = 65536
+MEDIA_PROBE_BYTES = 16384
 MEDIA_PROBE_RANGE = f"bytes=0-{MEDIA_PROBE_BYTES - 1}"
 
 
@@ -70,6 +73,11 @@ def _is_audio_only_url(url: str) -> bool:
     return bool(AUDIO_EXT_RE.search(path))
 
 
+def _is_static_vod_url(url: str) -> bool:
+    path = urllib.parse.urlsplit(url).path
+    return bool(STATIC_VOD_EXT_RE.search(path))
+
+
 def _is_audio_only_response(resp: object) -> bool:
     headers = getattr(resp, "headers", None)
     if headers is None:
@@ -86,11 +94,26 @@ def _is_non_media_response(resp: object) -> bool:
     return ctype.startswith(NON_MEDIA_CONTENT_TYPES)
 
 
+PLAIN_ERROR_PREFIXES = (
+    b"error",
+    b"404",
+    b"403",
+    b"not found",
+    b"forbidden",
+    b"access denied",
+    b"invalid",
+)
+
+
 def _is_html_error(chunk: bytes) -> bool:
     head_lower = chunk.removeprefix(b"\xef\xbb\xbf").lstrip().lower()
     if head_lower.startswith((b"<!doctype", b"<html", b"<head", b"<script")):
         return True
-    return bool(JSON_OBJ_START_RE.match(head_lower))
+    if JSON_OBJ_START_RE.match(head_lower):
+        return True
+    if len(chunk) < 4096 and head_lower.startswith(PLAIN_ERROR_PREFIXES):
+        return True
+    return False
 
 
 def _quality_from_stream_inf(line: str) -> str:
@@ -220,7 +243,8 @@ def _probe_hls_uri(
                 body, variant_url, timeout, max_latency_ms, depth + 1, remaining
             )
             total_ms = variant_ms + child.latency_ms
-            if child.ok and total_ms > max_latency_ms:
+            total_hops = 1 + child.hops
+            if child.ok and total_ms > max_latency_ms * total_hops:
                 return CheckResult(False, total_ms, "seg_slow", final_url=child.final_url or variant_url)
             return CheckResult(
                 child.ok,
@@ -230,7 +254,7 @@ def _probe_hls_uri(
                 content_hash=child.content_hash,
                 detected_quality=child.detected_quality,
                 speed_kbps=child.speed_kbps,
-                hops=1 + child.hops,
+                hops=total_hops,
             )
         except urllib.error.HTTPError as err:
             return CheckResult(False, float("inf"), f"seg_http_{err.code}")
@@ -284,6 +308,8 @@ def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
         return CheckResult(False, 0.0, "unsupported_protocol", final_url=url)
     if _is_audio_only_url(url):
         return CheckResult(False, 0.0, "audio_only", final_url=url)
+    if _is_static_vod_url(url):
+        return CheckResult(False, 0.0, "static_vod", final_url=url)
     is_m3u8_url = ".m3u8" in url.lower().split("?", 1)[0]
     try:
         resp, ttfb_ms = _open_with_range_fallback(url, timeout, use_range=not is_m3u8_url)
@@ -293,6 +319,8 @@ def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
             final_url = resp.geturl()
             if _is_audio_only_url(final_url) or _is_audio_only_response(resp):
                 return CheckResult(False, 0.0, "audio_only", final_url=final_url)
+            if _is_static_vod_url(final_url):
+                return CheckResult(False, 0.0, "static_vod", final_url=final_url)
             read_start = time.monotonic()
             chunk = resp.read(16384 if is_m3u8_url else MEDIA_PROBE_BYTES)
             read_seconds = time.monotonic() - read_start
@@ -311,7 +339,8 @@ def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
                 playlist_text = chunk.decode("utf-8-sig", errors="ignore")
                 seg = _probe_hls_segment(playlist_text, final_url, timeout, max_latency_ms)
                 total_ms = elapsed_ms + seg.latency_ms
-                if seg.ok and total_ms > max_latency_ms:
+                total_hops = 1 + seg.hops
+                if seg.ok and total_ms > max_latency_ms * total_hops:
                     return CheckResult(False, total_ms, "slow", final_url=seg.final_url or final_url)
                 return CheckResult(
                     seg.ok,
@@ -321,7 +350,7 @@ def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
                     content_hash=seg.content_hash,
                     detected_quality=seg.detected_quality,
                     speed_kbps=seg.speed_kbps,
-                    hops=1 + seg.hops,
+                    hops=total_hops,
                 )
             if _is_non_media_response(resp):
                 return CheckResult(False, elapsed_ms, "non_media", final_url=final_url)
@@ -411,6 +440,8 @@ def check_streams(
     timeout = float(config.get("check_timeout_seconds", 3))
     max_latency_ms = int(config.get("max_latency_ms", 2000))
     workers = int(config.get("check_workers", 30))
+    max_per_host = int(config.get("max_workers_per_host", 12))
+    host_circuit_threshold = int(config.get("host_circuit_threshold", 10))
     dead_cache_hours = float(config.get("dead_cache_hours", 72))
     collision_threshold = int(config.get("placeholder_collision_threshold", 3))
     cache_path = Path(str(config.get("cache_file", "output/stream_cache.json")))
@@ -432,22 +463,83 @@ def check_streams(
 
     print(
         f"[INFO] 开始测速过滤 (待测={len(to_check)}, 死链缓存跳过={skipped_dead}, "
-        f"并发={workers}, 超时={timeout}s, 耗时上限={max_latency_ms}ms)..."
+        f"并发={workers}, 单域名上限={max_per_host}, 超时={timeout}s, 耗时上限={max_latency_ms}ms)...",
+        flush=True,
     )
+    host_locks_guard = threading.Lock()
+    host_semaphores: dict[str, threading.BoundedSemaphore] = {}
+    host_consecutive_errors: dict[str, int] = {}
+    host_has_success: set[str] = set()
+    done_count = 0
+    total_to_check = len(to_check)
+
+    def _probe_with_host_limit(ch: Channel) -> CheckResult:
+        nonlocal done_count
+        host = (urllib.parse.urlsplit(ch.url).hostname or "").lower()
+        sem: threading.BoundedSemaphore | None = None
+        if host:
+            with host_locks_guard:
+                if (
+                    host_circuit_threshold > 0
+                    and host not in host_has_success
+                    and host_consecutive_errors.get(host, 0) >= host_circuit_threshold
+                ):
+                    done_count += 1
+                    return CheckResult(False, float("inf"), "host_unreachable")
+                if max_per_host > 0:
+                    sem = host_semaphores.get(host)
+                    if sem is None:
+                        sem = threading.BoundedSemaphore(max_per_host)
+                        host_semaphores[host] = sem
+
+        if sem is not None:
+            with sem:
+                with host_locks_guard:
+                    if (
+                        host_circuit_threshold > 0
+                        and host not in host_has_success
+                        and host_consecutive_errors.get(host, 0) >= host_circuit_threshold
+                    ):
+                        done_count += 1
+                        return CheckResult(False, float("inf"), "host_unreachable")
+                res = check_stream(ch.url, timeout, max_latency_ms)
+        else:
+            res = check_stream(ch.url, timeout, max_latency_ms)
+
+        with host_locks_guard:
+            if host:
+                if res.ok:
+                    host_has_success.add(host)
+                    host_consecutive_errors[host] = 0
+                elif res.status == "error":
+                    host_consecutive_errors[host] = host_consecutive_errors.get(host, 0) + 1
+            done_count += 1
+            if total_to_check >= 500 and done_count % 500 == 0:
+                print(f"[INFO] 测速进度: {done_count}/{total_to_check}", flush=True)
+        return res
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(
-            pool.map(lambda ch: check_stream(ch.url, timeout, max_latency_ms), to_check)
-        )
+        results = list(pool.map(_probe_with_host_limit, to_check))
 
     checked_at = time.time()
     passed_raw: list[tuple[Channel, CheckResult]] = []
+    status_counts: Counter[str] = Counter()
     for ch, res in zip(to_check, results):
+        status_counts[res.status] += 1
         if res.status in DEAD_CACHE_STATUSES:
             cache[ch.url] = {"status": res.status, "checked_at": checked_at}
         else:
             cache.pop(ch.url, None)
         if res.ok:
             passed_raw.append((ch, res))
+
+    failed_summary = ", ".join(
+        f"{st}={cnt}" for st, cnt in status_counts.most_common(6) if st != "ok"
+    )
+    print(
+        f"[INFO] 测速完成: 可用 {len(passed_raw)}/{len(to_check)}"
+        + (f" (主要淘汰原因: {failed_summary})" if failed_summary else "")
+    )
 
     kept, dropped = filter_placeholder_collisions(
         passed_raw, threshold=collision_threshold, alias_lookup=alias_lookup

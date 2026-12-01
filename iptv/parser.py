@@ -45,6 +45,11 @@ def parse_m3u(content: str, default_group: str) -> list[Channel]:
         elif line.startswith("#"):
             continue
         elif pending_meta is not None:
+            clean_url = line.split("#", 1)[0].strip()
+            if not clean_url:
+                pending_meta = None
+                pending_name = ""
+                continue
             group = pending_meta.pop("group-title", "") or default_group
             tvg_id = pending_meta.pop("tvg-id", "")
             tvg_name = pending_meta.pop("tvg-name", "") or pending_name
@@ -53,7 +58,7 @@ def parse_m3u(content: str, default_group: str) -> list[Channel]:
             channels.append(
                 Channel(
                     name=pending_name,
-                    url=line,
+                    url=clean_url,
                     group=group,
                     tvg_id=tvg_id,
                     tvg_name=tvg_name,

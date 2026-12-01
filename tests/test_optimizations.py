@@ -1,5 +1,7 @@
 import json
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -34,6 +36,7 @@ class DedupOptimizationTests(unittest.TestCase):
         self.assertEqual(normalize_channel_key("中央电视台13套"), "cctv13")
         self.assertEqual(normalize_channel_key("体育２"), normalize_channel_key("体育2"))
         self.assertEqual(normalize_channel_key("湖南卫视 超高清"), normalize_channel_key("湖南卫视"))
+        self.assertEqual(normalize_channel_key("湖南卫视频道"), normalize_channel_key("湖南卫视"))
         self.assertEqual(normalize_channel_key("湖南卫视 高清 1080P"), normalize_channel_key("湖南卫视"))
         self.assertEqual(normalize_channel_key("CCTV-4K 超高清"), "cctv4k")
 
@@ -79,6 +82,8 @@ class CheckerOptimizationTests(unittest.TestCase):
             "4K",
         )
         self.assertTrue(_is_html_error(b'{"code": 403, "msg": "forbidden"}'))
+        self.assertTrue(_is_html_error(b"404 Not Found"))
+        self.assertTrue(_is_html_error(b"Access Denied"))
         self.assertFalse(_is_html_error(bytes(2048)))
 
     def test_cache_only_persists_hard_dead_statuses(self):
@@ -115,6 +120,36 @@ class CheckerOptimizationTests(unittest.TestCase):
         self.assertEqual(len(seen_headers), 2)
         self.assertIn("Range", seen_headers[0])
         self.assertNotIn("Range", seen_headers[1])
+
+    def test_per_host_concurrency_limit_is_enforced(self):
+        channels = [Channel(f"Ch{i}", f"https://samehost.example/{i}.m3u8") for i in range(8)]
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+
+        def slow_probe(url, *_):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.02)
+            with lock:
+                active -= 1
+            return CheckResult(True, 20, "ok", final_url=url)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("iptv.checker.check_stream", side_effect=slow_probe):
+                check_streams(
+                    channels,
+                    {
+                        "cache_file": str(Path(tmp) / "cache.json"),
+                        "check_workers": 8,
+                        "max_workers_per_host": 2,
+                    },
+                    alias_lookup={},
+                    no_cache=True,
+                )
+        self.assertLessEqual(peak, 2)
 
 
 class GrouperOptimizationTests(unittest.TestCase):
@@ -237,6 +272,29 @@ class RankerOptimizationTests(unittest.TestCase):
             write_outputs(rows, [], out, channel_priority=["湖南卫视", "浙江卫视"])
             parsed = parse_playlist((out / "playlist.m3u").read_text(encoding="utf-8"), "other")
             self.assertEqual([ch.name for ch in parsed], ["湖南卫视", "浙江卫视", "北京卫视", "安徽卫视"])
+
+    def test_ipv4_preferred_over_raw_ipv6_literal(self):
+        v6 = Channel("CCTV1", "http://[2409:8087:1a01:df::4077]/live.m3u8")
+        v4 = Channel("CCTV1", "http://112.50.243.8/live.m3u8")
+        selected = rank_and_select(
+            [
+                (v6, CheckResult(True, 60, "ok")),
+                (v4, CheckResult(True, 120, "ok")),
+            ],
+            max_per_channel=2,
+            prefer_ipv4=True,
+        )
+        self.assertEqual([ch.url for ch in selected], [v4.url, v6.url])
+
+        selected_no_pref = rank_and_select(
+            [
+                (v6, CheckResult(True, 60, "ok")),
+                (v4, CheckResult(True, 120, "ok")),
+            ],
+            max_per_channel=2,
+            prefer_ipv4=False,
+        )
+        self.assertEqual([ch.url for ch in selected_no_pref], [v6.url, v4.url])
 
 
 if __name__ == "__main__":

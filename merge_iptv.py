@@ -118,6 +118,7 @@ def main() -> None:
             max_per_channel=max_per_channel,
             alias_lookup=alias_lookup,
             canonical_names=canonical_names,
+            prefer_ipv4=config.get("prefer_ipv4", True) is not False,
         )
 
     # 5. 分组归并（对最终有效线路统一归类）

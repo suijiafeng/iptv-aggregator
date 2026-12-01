@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from urllib.parse import urlsplit
 
@@ -28,6 +29,17 @@ QUALITY_LATENCY_BONUS_MS = 80.0
 LOW_SPEED_KBPS = 200.0
 LOW_SPEED_PENALTY_MS = 300.0
 MAX_SPEED_BONUS_MS = 120.0
+IPV6_LITERAL_PENALTY_MS = 150.0
+
+
+def _is_ipv6_literal_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").strip()
+    if not host:
+        return False
+    try:
+        return ipaddress.ip_address(host).version == 6
+    except ValueError:
+        return False
 
 
 def _quality_score(quality: str) -> int:
@@ -112,8 +124,10 @@ def unify_channel_metadata(
             ch.extra_attrs["tvg-language"] = best_lang
 
 
-def _route_sort_key(item: tuple[Channel, CheckResult]) -> tuple[float, float, float]:
-    """综合单跳延迟、实测吞吐速率与画质打分，避免多跳 HLS 吃亏或低速卡顿源排前。"""
+def _route_sort_key(
+    item: tuple[Channel, CheckResult], *, prefer_ipv4: bool = True
+) -> tuple[float, float, float]:
+    """综合单跳延迟、实测吞吐速率、画质与 IPv4 兼容性打分。"""
     ch, res = item
     per_hop_ms = res.latency_ms / max(res.hops, 1)
     quality_bonus = _quality_score(ch.quality) * QUALITY_LATENCY_BONUS_MS
@@ -123,7 +137,8 @@ def _route_sort_key(item: tuple[Channel, CheckResult]) -> tuple[float, float, fl
             speed_adjust = LOW_SPEED_PENALTY_MS
         else:
             speed_adjust = -min(res.speed_kbps / 100.0, MAX_SPEED_BONUS_MS)
-    effective_ms = per_hop_ms - quality_bonus + speed_adjust
+    ipv6_penalty = IPV6_LITERAL_PENALTY_MS if (prefer_ipv4 and _is_ipv6_literal_url(ch.url)) else 0.0
+    effective_ms = per_hop_ms - quality_bonus + speed_adjust + ipv6_penalty
     return (effective_ms, per_hop_ms, res.latency_ms)
 
 
@@ -149,6 +164,7 @@ def rank_and_select(
     max_per_channel: int,
     alias_lookup: dict[str, str] | None = None,
     canonical_names: dict[str, str] | None = None,
+    prefer_ipv4: bool = True,
 ) -> list[Channel]:
     """综合画质、单跳延迟与实测吞吐排序，回填真实探测清晰度，统一元数据并按 Host 多样性截取最优前 N 条。"""
     grouped_by_channel: dict[str, list[tuple[Channel, CheckResult]]] = {}
@@ -164,7 +180,10 @@ def rank_and_select(
 
     selected: list[Channel] = []
     for key in order_keys:
-        items = sorted(grouped_by_channel[key], key=_route_sort_key)
+        items = sorted(
+            grouped_by_channel[key],
+            key=lambda item: _route_sort_key(item, prefer_ipv4=prefer_ipv4),
+        )
         all_group_channels = [ch for ch, _ in items]
         unify_channel_metadata(all_group_channels, key, canonical_names=canonical_names)
         selected.extend(_select_diverse_routes(items, max_per_channel))

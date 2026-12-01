@@ -69,6 +69,8 @@ def _basic_channel_key(name: str) -> str:
     if m:
         num, region = m.group(1), m.group(2) or ""
         return f"cctv{num}{region}"
+    if cleaned.endswith("卫视频道") and len(cleaned) > 4:
+        cleaned = cleaned[:-2]
     return cleaned or normalized.lower()
 
 
@@ -139,9 +141,9 @@ def dedup_by_final_url(
     candidates: list[tuple[Channel, CheckResult]],
     alias_lookup: dict[str, str] | None = None,
 ) -> tuple[list[tuple[Channel, CheckResult]], int]:
-    """测速后按 (频道, 规范化 final_url) 二次去重，优先保留延迟更低的一条并合并元数据。"""
+    """测速后按 (频道, 规范化 final_url) 二次去重，优先保留延迟更低的一条并合并元数据与探测信息。"""
     ordered = sorted(candidates, key=lambda item: item[1].latency_ms)
-    seen_final_urls: dict[tuple[str, str], Channel] = {}
+    seen_final_urls: dict[tuple[str, str], tuple[Channel, CheckResult]] = {}
     kept: list[tuple[Channel, CheckResult]] = []
     dropped = 0
 
@@ -151,9 +153,14 @@ def dedup_by_final_url(
             dedup_key = (ch_key, _canonicalize_url(res.final_url))
             existing = seen_final_urls.get(dedup_key)
             if existing is not None:
-                _merge_channel_metadata(existing, ch)
+                existing_ch, existing_res = existing
+                _merge_channel_metadata(existing_ch, ch)
+                if not existing_res.detected_quality and res.detected_quality:
+                    existing_res.detected_quality = res.detected_quality
+                if res.speed_kbps > existing_res.speed_kbps:
+                    existing_res.speed_kbps = res.speed_kbps
                 dropped += 1
                 continue
-            seen_final_urls[dedup_key] = ch
+            seen_final_urls[dedup_key] = (ch, res)
         kept.append((ch, res))
     return kept, dropped
