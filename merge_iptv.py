@@ -22,6 +22,7 @@ from iptv import (
     rank_and_select,
     write_outputs,
 )
+from iptv.source_policy import snapshot_warning, stream_url_allowed
 
 
 def collect_channels(config: dict[str, object]) -> list[Channel]:
@@ -80,6 +81,13 @@ def main() -> None:
     # 1. 拉取解析
     channels = collect_channels(config)
 
+    # 公共订阅不应发布采集服务器自身的回环或局域网地址。
+    allow_private_streams = config.get("allow_private_streams") is True
+    before = len(channels)
+    channels = [ch for ch in channels if stream_url_allowed(ch.url, allow_private=allow_private_streams)]
+    if before != len(channels):
+        print(f"[INFO] 已排除 {before - len(channels)} 条不可分发或格式无效的线路")
+
     # 2. 黑名单过滤（测速前剔除无用分类/关键词，含归并后的黑名单分组如地方频道）
     channels = filter_excluded_channels(
         channels,
@@ -121,13 +129,23 @@ def main() -> None:
     )
 
     # 6. 输出 M3U 与 TXT
-    min_channels = int(config.get("min_channels_to_write", 50))
     out_dir = Path(args.output)
-    if (out_dir / "playlist.m3u").exists() and len(channels) < min_channels:
-        print(
-            f"[WARN] 本次有效线路仅 {len(channels)} 条（低于保护阈值 {min_channels}），"
-            "为防止上游异常清空列表，已保留原有输出文件。"
-        )
+    previous_path = out_dir / "playlist.m3u"
+    previous = (
+        parse_playlist(previous_path.read_text(encoding="utf-8"), "未分类")
+        if previous_path.is_file() else []
+    )
+    previous = [ch for ch in previous if stream_url_allowed(ch.url, allow_private=allow_private_streams)]
+    warning = snapshot_warning(
+        channels,
+        previous,
+        min_lines=int(config.get("min_channels_to_write", 50)),
+        min_ratio=float(config.get("min_channel_retention_ratio", 0.60)),
+        aliases=alias_lookup,
+    )
+    if warning:
+        outcome = "已保留原有输出文件" if previous_path.is_file() else "未生成低质量订阅"
+        print(f"[WARN] {warning}，{outcome}。")
         return
 
     write_outputs(

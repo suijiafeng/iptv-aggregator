@@ -18,3 +18,15 @@ python3 merge_iptv.py --check
 ```
 
 配置文件见 `sources.json`。
+
+## 接入上游与发布保护
+
+- 公开订阅默认排除回环和常见局域网地址。静态 M3U 快照里的 `127.0.0.1` 线路不能直接供其他设备播放。
+- 用 iPTV 这类实时解析服务时，把可访问的实例订阅地址（例如 `http://192.168.1.20:1905/interface.m3u`）作为 `sources` 的上游，而不是导入旧快照。聚合器和播放器都要能访问该实例。仅用于家庭内网时，可以在单独的本地配置里设 `allow_private_streams: true`，不要发布这份内网输出。
+- 有效线路低于 `min_channels_to_write`，或独立频道数低于上一次的 `min_channel_retention_ratio`（默认 60%）时，保留已有的 M3U 和 TXT。同一个频道的备用线路不能填补丢失的频道数。确认要主动缩减频道时，可在该次运行把比例临时设为 `0`。
+
+## 测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
