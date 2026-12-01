@@ -1,10 +1,16 @@
 import json
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from iptv.checker import _is_html_error, _quality_from_stream_inf, check_streams
+from iptv.checker import (
+    _is_html_error,
+    _open_with_range_fallback,
+    _quality_from_stream_inf,
+    check_streams,
+)
 from iptv.dedup import dedup_by_final_url, dedup_channels, normalize_channel_key
 from iptv.grouper import (
     apply_grouping,
@@ -13,7 +19,9 @@ from iptv.grouper import (
     normalize_group,
 )
 from iptv.models import Channel, CheckResult
+from iptv.parser import parse_playlist
 from iptv.ranker import rank_and_select
+from iptv.writer import write_outputs
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,6 +29,9 @@ ROOT = Path(__file__).resolve().parents[1]
 class DedupOptimizationTests(unittest.TestCase):
     def test_nfkc_and_stacked_quality_suffixes(self):
         self.assertEqual(normalize_channel_key("CCTV１"), "cctv1")
+        self.assertEqual(normalize_channel_key("央视1台"), "cctv1")
+        self.assertEqual(normalize_channel_key("中央5+"), "cctv5+")
+        self.assertEqual(normalize_channel_key("中央电视台13套"), "cctv13")
         self.assertEqual(normalize_channel_key("体育２"), normalize_channel_key("体育2"))
         self.assertEqual(normalize_channel_key("湖南卫视 超高清"), normalize_channel_key("湖南卫视"))
         self.assertEqual(normalize_channel_key("湖南卫视 高清 1080P"), normalize_channel_key("湖南卫视"))
@@ -88,6 +99,23 @@ class CheckerOptimizationTests(unittest.TestCase):
             saved = json.loads(cache_path.read_text(encoding="utf-8"))
             self.assertEqual(list(saved.keys()), ["https://example.com/dead"])
 
+    def test_range_416_retries_without_range_header(self):
+        seen_headers = []
+        fake_resp = MagicMock()
+
+        def fake_urlopen(req, timeout=3):
+            seen_headers.append(dict(req.header_items()))
+            if "Range" in req.headers:
+                raise urllib.error.HTTPError(req.full_url, 416, "Range Not Satisfiable", {}, None)
+            return fake_resp
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            resp, _ = _open_with_range_fallback("https://example.com/live", 3.0, use_range=True)
+        self.assertIs(resp, fake_resp)
+        self.assertEqual(len(seen_headers), 2)
+        self.assertIn("Range", seen_headers[0])
+        self.assertNotIn("Range", seen_headers[1])
+
 
 class GrouperOptimizationTests(unittest.TestCase):
     def setUp(self):
@@ -141,6 +169,15 @@ class GrouperOptimizationTests(unittest.TestCase):
         grouped = apply_grouping(routes, group_mapping=self.group_mapping)
         self.assertEqual([ch.group for ch in grouped], ["特色频道", "特色频道", "特色频道"])
 
+    def test_apply_grouping_aligns_unchecked_routes_without_tvg_id(self):
+        routes = [
+            Channel("测试台 HD", "https://example.com/1", "港澳台"),
+            Channel("测试台", "https://example.com/2", "特色频道"),
+            Channel("测试台 1080P", "https://example.com/3", "特色频道"),
+        ]
+        grouped = apply_grouping(routes, group_mapping=self.group_mapping)
+        self.assertEqual([ch.group for ch in grouped], ["特色频道", "特色频道", "特色频道"])
+
 
 class RankerOptimizationTests(unittest.TestCase):
     def test_balanced_latency_and_quality_plus_detected_quality_backfill(self):
@@ -172,6 +209,34 @@ class RankerOptimizationTests(unittest.TestCase):
             [ch.url for ch in selected],
             ["https://host1.example/a", "https://host2.example/a", "https://host3.example/a"],
         )
+
+    def test_per_hop_latency_and_throughput_ranking(self):
+        slow_throughput = Channel("CCTV1", "https://a.example/1")
+        fast_hls = Channel("CCTV1", "https://b.example/1")
+        direct = Channel("CCTV1", "https://c.example/1")
+        selected = rank_and_select(
+            [
+                (slow_throughput, CheckResult(True, 100, "ok", speed_kbps=80.0, hops=1)),
+                (fast_hls, CheckResult(True, 260, "ok", speed_kbps=3000.0, hops=2)),
+                (direct, CheckResult(True, 180, "ok", speed_kbps=1000.0, hops=1)),
+            ],
+            max_per_channel=3,
+        )
+        # fast_hls: 130 - 30 = 100; direct: 180 - 10 = 170; slow_throughput: 100 + 300 = 400
+        self.assertEqual([ch.url for ch in selected], [fast_hls.url, direct.url, slow_throughput.url])
+
+    def test_channel_priority_ordering_in_writer(self):
+        rows = [
+            Channel("安徽卫视", "https://example.com/ah", "卫视频道"),
+            Channel("浙江卫视", "https://example.com/zj", "卫视频道"),
+            Channel("湖南卫视", "https://example.com/hn", "卫视频道"),
+            Channel("北京卫视", "https://example.com/bj", "卫视频道"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            write_outputs(rows, [], out, channel_priority=["湖南卫视", "浙江卫视"])
+            parsed = parse_playlist((out / "playlist.m3u").read_text(encoding="utf-8"), "other")
+            self.assertEqual([ch.name for ch in parsed], ["湖南卫视", "浙江卫视", "北京卫视", "安徽卫视"])
 
 
 if __name__ == "__main__":

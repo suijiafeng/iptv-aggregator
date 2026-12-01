@@ -126,6 +126,7 @@ def main() -> None:
         group_mapping=config.get("group_mapping", {}),
         channel_group_mapping=config.get("channel_group_mapping", {}),
         exclude_groups=exclude_groups,
+        alias_lookup=alias_lookup,
     )
 
     # 6. 输出 M3U 与 TXT
@@ -154,6 +155,7 @@ def main() -> None:
         out_dir,
         group_order=config.get("group_order", []),
         alias_lookup=alias_lookup,
+        channel_priority=config.get("channel_priority", []),
     )
     print(f"[DONE] 已生成:\n  - {out_dir / 'playlist.m3u'}\n  - {out_dir / 'playlist.txt'}")
 

@@ -58,3 +58,5 @@ class CheckResult:
     final_url: str = ""
     content_hash: str = ""
     detected_quality: str = ""
+    speed_kbps: float = 0.0
+    hops: int = 1

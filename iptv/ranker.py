@@ -25,6 +25,9 @@ QUALITY_PRIORITY: dict[str, int] = {
 
 # 每高一级画质给予的等效延迟加分（毫秒）：避免高延迟“假高清”压倒极速流畅源
 QUALITY_LATENCY_BONUS_MS = 80.0
+LOW_SPEED_KBPS = 200.0
+LOW_SPEED_PENALTY_MS = 300.0
+MAX_SPEED_BONUS_MS = 120.0
 
 
 def _quality_score(quality: str) -> int:
@@ -109,14 +112,22 @@ def unify_channel_metadata(
             ch.extra_attrs["tvg-language"] = best_lang
 
 
-def _route_sort_key(item: tuple[Channel, float]) -> tuple[float, float]:
-    """综合延迟与画质打分：画质按等效延迟折算，防止高延迟标题党压倒极速稳定源。"""
-    ch, latency_ms = item
-    effective_ms = latency_ms - _quality_score(ch.quality) * QUALITY_LATENCY_BONUS_MS
-    return (effective_ms, latency_ms)
+def _route_sort_key(item: tuple[Channel, CheckResult]) -> tuple[float, float, float]:
+    """综合单跳延迟、实测吞吐速率与画质打分，避免多跳 HLS 吃亏或低速卡顿源排前。"""
+    ch, res = item
+    per_hop_ms = res.latency_ms / max(res.hops, 1)
+    quality_bonus = _quality_score(ch.quality) * QUALITY_LATENCY_BONUS_MS
+    speed_adjust = 0.0
+    if res.speed_kbps > 0:
+        if res.speed_kbps < LOW_SPEED_KBPS:
+            speed_adjust = LOW_SPEED_PENALTY_MS
+        else:
+            speed_adjust = -min(res.speed_kbps / 100.0, MAX_SPEED_BONUS_MS)
+    effective_ms = per_hop_ms - quality_bonus + speed_adjust
+    return (effective_ms, per_hop_ms, res.latency_ms)
 
 
-def _select_diverse_routes(items: list[tuple[Channel, float]], limit: int) -> list[Channel]:
+def _select_diverse_routes(items: list[tuple[Channel, CheckResult]], limit: int) -> list[Channel]:
     """按综合排序结果优先覆盖不同 Host 以提升容灾，再用同 Host 备选补足至 limit 条。"""
     if limit <= 0 or len(items) <= limit:
         return [ch for ch, _ in items]
@@ -139,8 +150,8 @@ def rank_and_select(
     alias_lookup: dict[str, str] | None = None,
     canonical_names: dict[str, str] | None = None,
 ) -> list[Channel]:
-    """综合画质与延迟排序，回填真实探测清晰度，统一元数据并按 Host 多样性截取最优前 N 条。"""
-    grouped_by_channel: dict[str, list[tuple[Channel, float]]] = {}
+    """综合画质、单跳延迟与实测吞吐排序，回填真实探测清晰度，统一元数据并按 Host 多样性截取最优前 N 条。"""
+    grouped_by_channel: dict[str, list[tuple[Channel, CheckResult]]] = {}
     order_keys: list[str] = []
     for ch, res in candidates:
         if res.detected_quality:
@@ -149,7 +160,7 @@ def rank_and_select(
         if key not in grouped_by_channel:
             grouped_by_channel[key] = []
             order_keys.append(key)
-        grouped_by_channel[key].append((ch, res.latency_ms))
+        grouped_by_channel[key].append((ch, res))
 
     selected: list[Channel] = []
     for key in order_keys:

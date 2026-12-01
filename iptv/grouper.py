@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from .dedup import normalize_channel_key
 from .models import Channel
 
 PROVINCE_KEYWORDS: tuple[str, ...] = (
@@ -149,11 +150,13 @@ def apply_grouping(
     group_mapping: dict[str, list[str]] | None = None,
     channel_group_mapping: dict[str, list[str]] | None = None,
     exclude_groups: set[str] | None = None,
+    alias_lookup: dict[str, str] | None = None,
 ) -> list[Channel]:
-    """将最终保留的有效频道统一归并到标准分组，并按多数表决确保相同 tvg-id 的多条线路落在同一分组。"""
+    """将最终保留的有效频道统一归并到标准分组，并按多数表决确保同频道多条线路落在同一分组。"""
     exclude_group_list = list(exclude_groups) if exclude_groups else []
     result: list[Channel] = []
-    votes_by_tvg_id: dict[str, dict[str, int]] = {}
+    votes_by_identity: dict[str, dict[str, int]] = {}
+    identities: list[str] = []
     for ch in channels:
         if group_mapping is not None or channel_group_mapping is not None:
             ch.group = normalize_group(
@@ -163,16 +166,18 @@ def apply_grouping(
             )
             if exclude_group_list and _matches_any(ch.group.lower(), exclude_group_list):
                 continue
-        if ch.tvg_id:
-            counts = votes_by_tvg_id.setdefault(ch.tvg_id, {})
+        identity = ch.tvg_id or normalize_channel_key(ch.name, alias_lookup=alias_lookup)
+        if identity:
+            counts = votes_by_identity.setdefault(identity, {})
             counts[ch.group] = counts.get(ch.group, 0) + 1
+        identities.append(identity)
         result.append(ch)
 
     winning_group: dict[str, str] = {
-        tid: max(counts.items(), key=lambda item: item[1])[0]
-        for tid, counts in votes_by_tvg_id.items()
+        ident: max(counts.items(), key=lambda item: item[1])[0]
+        for ident, counts in votes_by_identity.items()
     }
-    for ch in result:
-        if ch.tvg_id and ch.tvg_id in winning_group:
-            ch.group = winning_group[ch.tvg_id]
+    for ch, identity in zip(result, identities):
+        if identity and identity in winning_group:
+            ch.group = winning_group[identity]
     return result

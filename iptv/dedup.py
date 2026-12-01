@@ -10,6 +10,7 @@ from .models import QUALITY_SUFFIX_RE, Channel, CheckResult
 
 BRACKET_META_RE = re.compile(r"[\(\[（【][^\)\]）】]*[\)\]）】]")
 CCTV_NUM_RE = re.compile(r"^cctv0*(\d+\+?)(?:(欧洲|美洲)|[\u4e00-\u9fff]+)?$")
+CCTV_CN_RE = re.compile(r"^(?:央视|中央(?:电视台)?)0*(\d+\+?)(?:台|套|频道)?(?:(欧洲|美洲)|[\u4e00-\u9fff]+)?$")
 
 
 def _canonicalize_url(url: str) -> str:
@@ -64,7 +65,7 @@ def _basic_channel_key(name: str) -> str:
     cleaned = re.sub(r"[\s\-_·]+", "", stripped).lower()
     if cleaned == "cctv":
         return re.sub(r"[\s\-_·]+", "", no_brackets).lower()
-    m = CCTV_NUM_RE.match(cleaned)
+    m = CCTV_NUM_RE.match(cleaned) or CCTV_CN_RE.match(cleaned)
     if m:
         num, region = m.group(1), m.group(2) or ""
         return f"cctv{num}{region}"

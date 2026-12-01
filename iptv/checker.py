@@ -33,6 +33,36 @@ NON_MEDIA_CONTENT_TYPES = (
 MAX_HLS_VARIANTS = 3
 MAX_HLS_REQUESTS = 6
 MAX_HLS_DEPTH = 2
+MEDIA_PROBE_BYTES = 65536
+MEDIA_PROBE_RANGE = f"bytes=0-{MEDIA_PROBE_BYTES - 1}"
+
+
+def _open_with_range_fallback(
+    url: str, timeout: float, *, use_range: bool
+) -> tuple[object, float]:
+    """发起 HTTP GET；若带 Range 触发 416，则自动去掉 Range 重试一次，返回 (resp, ttfb_ms)。"""
+    headers = {"User-Agent": USER_AGENT}
+    if use_range:
+        headers["Range"] = MEDIA_PROBE_RANGE
+    req = urllib.request.Request(url, method="GET", headers=headers)
+    start = time.monotonic()
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+        return resp, (time.monotonic() - start) * 1000.0
+    except urllib.error.HTTPError as err:
+        if use_range and err.code == 416:
+            retry_req = urllib.request.Request(url, method="GET", headers={"User-Agent": USER_AGENT})
+            start = time.monotonic()
+            resp = urllib.request.urlopen(retry_req, timeout=timeout)
+            return resp, (time.monotonic() - start) * 1000.0
+        raise
+
+
+def _calc_speed_kbps(byte_count: int, read_seconds: float) -> float:
+    """根据采样读取字节数与耗时估算吞吐速率（KB/s），样本过小时返回 0。"""
+    if byte_count < 8192 or read_seconds <= 0:
+        return 0.0
+    return (byte_count / 1024.0) / max(read_seconds, 0.001)
 
 
 def _is_audio_only_url(url: str) -> bool:
@@ -199,6 +229,8 @@ def _probe_hls_uri(
                 final_url=child.final_url or variant_url,
                 content_hash=child.content_hash,
                 detected_quality=child.detected_quality,
+                speed_kbps=child.speed_kbps,
+                hops=1 + child.hops,
             )
         except urllib.error.HTTPError as err:
             return CheckResult(False, float("inf"), f"seg_http_{err.code}")
@@ -209,14 +241,9 @@ def _probe_hls_uri(
         return CheckResult(False, 0.0, "audio_only", final_url=base_url)
 
     remaining[0] -= 1
-    seg_req = urllib.request.Request(
-        next_uri,
-        method="GET",
-        headers={"User-Agent": USER_AGENT, "Range": "bytes=0-2047"},
-    )
-    start = time.monotonic()
     try:
-        with urllib.request.urlopen(seg_req, timeout=timeout) as resp:
+        resp, ttfb_ms = _open_with_range_fallback(next_uri, timeout, use_range=True)
+        with resp:
             if not (200 <= resp.status < 400):
                 return CheckResult(False, float("inf"), f"seg_http_{resp.status}")
             if _is_audio_only_response(resp):
@@ -226,8 +253,10 @@ def _probe_hls_uri(
             total_bytes = _get_response_total_bytes(resp)
             if total_bytes is not None and total_bytes < 16 * 1024:
                 return CheckResult(False, float("inf"), "seg_tiny_file")
-            seg_chunk = resp.read(2048)
-            seg_ms = (time.monotonic() - start) * 1000.0
+            read_start = time.monotonic()
+            seg_chunk = resp.read(MEDIA_PROBE_BYTES)
+            read_seconds = time.monotonic() - read_start
+            seg_ms = ttfb_ms + read_seconds * 1000.0
             if not seg_chunk:
                 return CheckResult(False, seg_ms, "seg_empty")
             if _is_html_error(seg_chunk):
@@ -240,6 +269,8 @@ def _probe_hls_uri(
                 "ok",
                 final_url=base_url,
                 content_hash=hashlib.sha1(seg_chunk).hexdigest(),
+                speed_kbps=_calc_speed_kbps(len(seg_chunk), read_seconds),
+                hops=1,
             )
     except urllib.error.HTTPError as err:
         return CheckResult(False, float("inf"), f"seg_http_{err.code}")
@@ -254,20 +285,18 @@ def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
     if _is_audio_only_url(url):
         return CheckResult(False, 0.0, "audio_only", final_url=url)
     is_m3u8_url = ".m3u8" in url.lower().split("?", 1)[0]
-    headers = {"User-Agent": USER_AGENT}
-    if not is_m3u8_url:
-        headers["Range"] = "bytes=0-2047"
-    req = urllib.request.Request(url, method="GET", headers=headers)
-    start = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        resp, ttfb_ms = _open_with_range_fallback(url, timeout, use_range=not is_m3u8_url)
+        with resp:
             if not (200 <= resp.status < 400):
                 return CheckResult(False, float("inf"), f"http_{resp.status}")
             final_url = resp.geturl()
             if _is_audio_only_url(final_url) or _is_audio_only_response(resp):
                 return CheckResult(False, 0.0, "audio_only", final_url=final_url)
-            chunk = resp.read(16384 if is_m3u8_url else 2048)
-            elapsed_ms = (time.monotonic() - start) * 1000.0
+            read_start = time.monotonic()
+            chunk = resp.read(16384 if is_m3u8_url else MEDIA_PROBE_BYTES)
+            read_seconds = time.monotonic() - read_start
+            elapsed_ms = ttfb_ms + read_seconds * 1000.0
             if not chunk:
                 return CheckResult(False, elapsed_ms, "empty")
             if _is_html_error(chunk):
@@ -291,6 +320,8 @@ def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
                     final_url=seg.final_url or final_url,
                     content_hash=seg.content_hash,
                     detected_quality=seg.detected_quality,
+                    speed_kbps=seg.speed_kbps,
+                    hops=1 + seg.hops,
                 )
             if _is_non_media_response(resp):
                 return CheckResult(False, elapsed_ms, "non_media", final_url=final_url)
@@ -303,6 +334,8 @@ def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
                 "ok",
                 final_url=final_url,
                 content_hash=hashlib.sha1(chunk).hexdigest(),
+                speed_kbps=_calc_speed_kbps(len(chunk), read_seconds),
+                hops=1,
             )
     except urllib.error.HTTPError as err:
         return CheckResult(False, float("inf"), f"http_{err.code}")

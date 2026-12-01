@@ -35,7 +35,9 @@ def _channel_order(key: str) -> tuple:
 
 
 def _ordered_routes(
-    channels: list[Channel], alias_lookup: dict[str, str] | None
+    channels: list[Channel],
+    alias_lookup: dict[str, str] | None,
+    priority_index: dict[str, int] | None = None,
 ) -> list[Channel]:
     stations: dict[str, list[Channel]] = {}
     for channel in channels:
@@ -43,12 +45,17 @@ def _ordered_routes(
         # full-width digits sort the same way; it doesn't rewrite output.
         key = normalize_channel_key(channel.name, alias_lookup=alias_lookup)
         stations.setdefault(key, []).append(channel)
+
+    fallback_rank = len(priority_index) if priority_index else 0
+
+    def _station_sort_key(value: str) -> tuple:
+        normalized = unicodedata.normalize("NFKC", value).casefold()
+        prio = priority_index.get(normalized, fallback_rank) if priority_index else 0
+        return (prio, _channel_order(normalized))
+
     return [
         route
-        for key in sorted(
-            stations,
-            key=lambda value: _channel_order(unicodedata.normalize("NFKC", value).casefold()),
-        )
+        for key in sorted(stations, key=_station_sort_key)
         for route in stations[key]
     ]
 
@@ -59,8 +66,18 @@ def write_outputs(
     out_dir: Path,
     group_order: list[str] | None = None,
     alias_lookup: dict[str, str] | None = None,
+    channel_priority: list[str] | None = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    priority_index: dict[str, int] | None = None
+    if channel_priority:
+        priority_index = {}
+        for idx, name in enumerate(channel_priority):
+            key = unicodedata.normalize(
+                "NFKC", normalize_channel_key(name, alias_lookup=alias_lookup)
+            ).casefold()
+            priority_index.setdefault(key, idx)
 
     grouped: dict[str, list[Channel]] = {}
     for ch in channels:
@@ -77,7 +94,7 @@ def write_outputs(
 
     ordered_channels: list[Channel] = []
     for g in sorted_groups:
-        grouped[g] = _ordered_routes(grouped[g], alias_lookup)
+        grouped[g] = _ordered_routes(grouped[g], alias_lookup, priority_index=priority_index)
         ordered_channels.extend(grouped[g])
 
     # 输出 M3U
