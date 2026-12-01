@@ -2,9 +2,55 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from pathlib import Path
 
+from .dedup import normalize_channel_key
 from .models import Channel
+
+
+_CCTV_NUMBER = re.compile(r"^cctv([0-9]+)(\+)?(欧洲|美洲)?$")
+_NUMBER_PARTS = re.compile(r"([0-9]+)")
+
+
+def _number_order(digits: str) -> tuple[int, str]:
+    value = digits.lstrip("0")
+    return len(value), value
+
+
+def _channel_order(key: str) -> tuple:
+    """Naturally order names without changing names, identities or route ranking."""
+    cctv = _CCTV_NUMBER.fullmatch(key)
+    if cctv:
+        number, plus, region = cctv.groups()
+        return (0, _number_order(number), bool(plus), {None: 0, "欧洲": 1, "美洲": 2}[region])
+    if key in ("cctv4k", "cctv8k"):
+        return (1, int(key[4]))
+    parts = _NUMBER_PARTS.split(key)
+    return (2, tuple(
+        (1, _number_order(part)) if index % 2 else (0, part)
+        for index, part in enumerate(parts)
+    ))
+
+
+def _ordered_routes(
+    channels: list[Channel], alias_lookup: dict[str, str] | None
+) -> list[Channel]:
+    stations: dict[str, list[Channel]] = {}
+    for channel in channels:
+        # Use the same station identity as dedup/ranking. NFKC also makes
+        # full-width digits sort the same way; it doesn't rewrite output.
+        key = normalize_channel_key(channel.name, alias_lookup=alias_lookup)
+        stations.setdefault(key, []).append(channel)
+    return [
+        route
+        for key in sorted(
+            stations,
+            key=lambda value: _channel_order(unicodedata.normalize("NFKC", value).casefold()),
+        )
+        for route in stations[key]
+    ]
 
 
 def write_outputs(
@@ -12,6 +58,7 @@ def write_outputs(
     epg_urls: list[str],
     out_dir: Path,
     group_order: list[str] | None = None,
+    alias_lookup: dict[str, str] | None = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -30,6 +77,7 @@ def write_outputs(
 
     ordered_channels: list[Channel] = []
     for g in sorted_groups:
+        grouped[g] = _ordered_routes(grouped[g], alias_lookup)
         ordered_channels.extend(grouped[g])
 
     # 输出 M3U

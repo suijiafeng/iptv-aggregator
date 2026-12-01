@@ -153,6 +153,7 @@ def main() -> None:
         config.get("epg_urls", []),
         out_dir,
         group_order=config.get("group_order", []),
+        alias_lookup=alias_lookup,
     )
     print(f"[DONE] 已生成:\n  - {out_dir / 'playlist.m3u'}\n  - {out_dir / 'playlist.txt'}")
 

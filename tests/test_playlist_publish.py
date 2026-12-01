@@ -139,6 +139,44 @@ class CliPublishTests(unittest.TestCase):
                 thread.join()
         self.assertIn(url, (self.output / "playlist.m3u").read_text(encoding="utf-8"))
 
+    def test_checked_export_sorts_only_playable_channels(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/down.m3u8":
+                    self.send_error(404)
+                    return
+                if self.path.endswith(".m3u8"):
+                    data = f"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\n{self.path.removesuffix('.m3u8')}.ts\n".encode()
+                else:
+                    data = self.path.encode().ljust(20000, b"0")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.config["allow_private_streams"] = True
+        self.config["channel_group_mapping"] = {"央视频道": ["cctv"]}
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            root = f"http://127.0.0.1:{server.server_port}"
+            try:
+                self.run_aggregator([
+                    ("CCTV10", root + "/ten.m3u8"),
+                    ("CCTV1", root + "/down.m3u8"),
+                    ("CCTV2", root + "/two.m3u8"),
+                ], "--check", "--no-cache")
+            finally:
+                server.shutdown()
+                thread.join()
+        for name in ("playlist.m3u", "playlist.txt"):
+            with self.subTest(format=name):
+                rows = parse_playlist((self.output / name).read_text(encoding="utf-8"), "fallback")
+                self.assertEqual([row.name for row in rows], ["CCTV2", "CCTV10"])
+
     def test_private_mode_can_keep_lan_urls(self):
         self.config["allow_private_streams"] = True
         self.run_aggregator([("local", "http://192.168.1.20:1905/relay/a.m3u8")])
