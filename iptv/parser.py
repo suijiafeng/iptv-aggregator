@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import re
 import urllib.request
 from pathlib import Path
 
 from .models import ATTR_RE, USER_AGENT, Channel, extract_quality
+
+
+_EXTINF_SEPARATOR = re.compile(r'^(?:[^",]|"[^"]*")*,')
+_HLS_TAGS = ("#EXT-X-STREAM-INF:", "#EXT-X-TARGETDURATION:", "#EXT-X-MEDIA-SEQUENCE:")
 
 
 def fetch_text(source: str, timeout: int = 15) -> str:
@@ -23,13 +28,17 @@ def fetch_text(source: str, timeout: int = 15) -> str:
 def parse_m3u(content: str, default_group: str) -> list[Channel]:
     """解析标准 M3U / M3U8 文本。"""
     channels: list[Channel] = []
-    lines = [line.strip() for line in content.splitlines() if line.strip()]
+    lines = [line.strip().lstrip("\ufeff") for line in content.splitlines() if line.strip()]
+    # A stream manifest contains media segments or variants, not standalone channels.
+    if any(line.upper().startswith(_HLS_TAGS) for line in lines):
+        return channels
     pending_meta: dict[str, str] | None = None
     pending_name = ""
 
     for line in lines:
         if line.startswith("#EXTINF:"):
-            comma_idx = line.rfind(",")
+            separator = _EXTINF_SEPARATOR.match(line)
+            comma_idx = separator.end() - 1 if separator else -1
             meta_part = line[:comma_idx] if comma_idx != -1 else line
             pending_name = line[comma_idx + 1 :].strip() if comma_idx != -1 else "未知频道"
             pending_meta = dict(ATTR_RE.findall(meta_part))

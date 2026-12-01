@@ -17,18 +17,12 @@ from .models import USER_AGENT, Channel, CheckResult
 
 AUDIO_EXT_RE = re.compile(r"\.(mp3|aac|ogg|flac|m4a|wav|opus|pls|wma)$", re.I)
 
-PERMANENT_FAIL_STATUSES = {
-    "empty",
-    "html_error",
-    "invalid_m3u8",
-    "m3u8_no_segment",
-    "m3u8_vod_endlist",
-    "tiny_static_video",
-    "audio_only",
-    "seg_empty",
-    "seg_html_error",
-    "seg_tiny_file",
-}
+# Only cache a missing root resource for the full TTL. A child playlist or
+# segment may be temporary, and 403/429 can be specific to the probe network.
+DEAD_CACHE_STATUSES = {"http_404", "http_410"}
+MAX_HLS_VARIANTS = 3
+MAX_HLS_REQUESTS = 6
+MAX_HLS_DEPTH = 2
 
 
 def _is_audio_only_url(url: str) -> bool:
@@ -45,7 +39,7 @@ def _is_audio_only_response(resp: object) -> bool:
 
 
 def _is_html_error(chunk: bytes) -> bool:
-    head_lower = chunk.lstrip().lower()
+    head_lower = chunk.removeprefix(b"\xef\xbb\xbf").lstrip().lower()
     return head_lower.startswith((b"<!doctype", b"<html", b"<head", b"<script"))
 
 
@@ -66,15 +60,23 @@ def _get_response_total_bytes(resp: object) -> int | None:
     return None
 
 
-def _extract_first_hls_uri(playlist_text: str, base_url: str) -> tuple[str | None, bool]:
-    """从 M3U8 索引中提取第一条非注释 URI，并判断是否为多码率主索引（Master Playlist）。"""
-    is_master = "#EXT-X-STREAM-INF" in playlist_text
-    for raw_line in playlist_text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        return urllib.parse.urljoin(base_url, line), is_master
-    return None, is_master
+def _hls_uris(playlist_text: str, base_url: str) -> tuple[list[str], bool]:
+    """Read variant URIs only after STREAM-INF; otherwise read the first segment."""
+    lines = [line.strip().lstrip("\ufeff") for line in playlist_text.splitlines()]
+    is_master = any(line.upper().startswith("#EXT-X-STREAM-INF:") for line in lines)
+    pending = False
+    uris: list[str] = []
+    for line in lines:
+        if line.upper().startswith("#EXT-X-STREAM-INF:"):
+            pending = True
+        elif line and not line.startswith("#") and (pending or not is_master):
+            uri = urllib.parse.urljoin(base_url, line)
+            if uri not in uris:
+                uris.append(uri)
+            pending = False
+            if len(uris) >= (MAX_HLS_VARIANTS if is_master else 1):
+                break
+    return uris, is_master
 
 
 def _probe_hls_segment(
@@ -83,53 +85,71 @@ def _probe_hls_segment(
     timeout: float,
     max_latency_ms: int,
     depth: int = 0,
+    remaining: list[int] | None = None,
 ) -> CheckResult:
-    """对 M3U8 进行二级探活：拦截静态点播占位片，并探测首个真实媒体分片是否可读及记录内容指纹。"""
+    """Probe a media segment, falling back across a bounded number of variants."""
     upper_text = playlist_text.upper()
     if "#EXT-X-ENDLIST" in upper_text or "#EXT-X-PLAYLIST-TYPE:VOD" in upper_text:
         return CheckResult(False, float("inf"), "m3u8_vod_endlist", final_url=base_url)
 
-    next_uri, is_master = _extract_first_hls_uri(playlist_text, base_url)
-    if not next_uri:
+    uris, is_master = _hls_uris(playlist_text, base_url)
+    if not uris:
         return CheckResult(False, float("inf"), "m3u8_no_segment", final_url=base_url)
+    if remaining is None:
+        remaining = [MAX_HLS_REQUESTS]
+
+    failure = CheckResult(False, float("inf"), "hls_request_limit", final_url=base_url)
+    for uri in uris:
+        if remaining[0] == 0:
+            break
+        result = _probe_hls_uri(uri, is_master, base_url, timeout, max_latency_ms, depth, remaining)
+        if result.ok:
+            return result
+        failure = result
+    return failure
+
+
+def _probe_hls_uri(
+    next_uri: str,
+    is_master: bool,
+    base_url: str,
+    timeout: float,
+    max_latency_ms: int,
+    depth: int,
+    remaining: list[int],
+) -> CheckResult:
     if not next_uri.startswith(("http://", "https://")):
-        return CheckResult(True, 0.0, "ok", final_url=base_url)
+        return CheckResult(False, 0.0, "unsupported_hls_uri", final_url=base_url)
 
     looks_like_playlist = is_master or ".m3u8" in next_uri.lower().split("?", 1)[0]
-    if looks_like_playlist and depth < 2:
+    if looks_like_playlist:
+        if depth >= MAX_HLS_DEPTH:
+            return CheckResult(False, float("inf"), "hls_depth_limit", final_url=base_url)
+        remaining[0] -= 1
         req = urllib.request.Request(next_uri, method="GET", headers={"User-Agent": USER_AGENT})
         start = time.monotonic()
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                if not (200 <= resp.status < 400):
-                    return CheckResult(False, float("inf"), f"seg_http_{resp.status}")
-                sub_raw = resp.read(16384)
-                sub_ms = (time.monotonic() - start) * 1000.0
-                if not sub_raw:
-                    return CheckResult(False, sub_ms, "seg_empty")
-                if _is_html_error(sub_raw):
-                    return CheckResult(False, sub_ms, "seg_html_error")
-                if sub_ms > max_latency_ms:
-                    return CheckResult(False, sub_ms, "seg_slow")
-                sub_text = sub_raw.decode("utf-8", errors="ignore")
-                if "#extm3u" in sub_text.lower():
-                    child = _probe_hls_segment(
-                        sub_text, resp.geturl(), timeout, max_latency_ms, depth + 1
-                    )
-                    return CheckResult(
-                        child.ok,
-                        sub_ms + child.latency_ms,
-                        child.status,
-                        final_url=child.final_url or resp.geturl(),
-                        content_hash=child.content_hash,
-                    )
-                return CheckResult(
-                    True,
-                    sub_ms,
-                    "ok",
-                    final_url=resp.geturl(),
-                    content_hash=hashlib.sha1(sub_raw[:2048]).hexdigest(),
-                )
+                raw = resp.read(16384)
+                variant_ms = (time.monotonic() - start) * 1000.0
+                if not raw:
+                    return CheckResult(False, variant_ms, "seg_empty")
+                if variant_ms > max_latency_ms:
+                    return CheckResult(False, variant_ms, "seg_slow")
+                body = raw.decode("utf-8-sig", errors="ignore").lstrip()
+                if not body.upper().startswith("#EXTM3U"):
+                    return CheckResult(False, variant_ms, "invalid_hls_variant")
+                variant_url = resp.geturl()
+            child = _probe_hls_segment(
+                body, variant_url, timeout, max_latency_ms, depth + 1, remaining
+            )
+            return CheckResult(
+                child.ok,
+                variant_ms + child.latency_ms,
+                child.status,
+                final_url=child.final_url or variant_url,
+                content_hash=child.content_hash,
+            )
         except urllib.error.HTTPError as err:
             return CheckResult(False, float("inf"), f"seg_http_{err.code}")
         except Exception:
@@ -138,6 +158,7 @@ def _probe_hls_segment(
     if _is_audio_only_url(next_uri):
         return CheckResult(False, 0.0, "audio_only", final_url=base_url)
 
+    remaining[0] -= 1
     seg_req = urllib.request.Request(
         next_uri,
         method="GET",
@@ -177,7 +198,7 @@ def _probe_hls_segment(
 def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
     """检测直播流 URL 连通性与响应耗时（含 M3U8 二级分片探活、纯音频拦截与静态占位片拦截）。"""
     if not url.startswith(("http://", "https://")):
-        return CheckResult(True, 0.0, "ok", final_url=url)
+        return CheckResult(False, 0.0, "unsupported_protocol", final_url=url)
     if _is_audio_only_url(url):
         return CheckResult(False, 0.0, "audio_only", final_url=url)
     is_m3u8_url = ".m3u8" in url.lower().split("?", 1)[0]
@@ -199,14 +220,14 @@ def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
                 return CheckResult(False, elapsed_ms, "empty")
             if _is_html_error(chunk):
                 return CheckResult(False, elapsed_ms, "html_error")
-            head_lower = chunk.lstrip().lower()
+            head_lower = chunk.removeprefix(b"\xef\xbb\xbf").lstrip().lower()
             is_hls_body = head_lower.startswith(b"#extm3u")
             if is_m3u8_url and not is_hls_body:
                 return CheckResult(False, elapsed_ms, "invalid_m3u8")
             if elapsed_ms > max_latency_ms:
                 return CheckResult(False, elapsed_ms, "slow")
             if is_hls_body:
-                playlist_text = chunk.decode("utf-8", errors="ignore")
+                playlist_text = chunk.decode("utf-8-sig", errors="ignore")
                 seg = _probe_hls_segment(playlist_text, final_url, timeout, max_latency_ms)
                 return CheckResult(
                     seg.ok,
@@ -312,9 +333,7 @@ def check_streams(
     for ch in channels:
         entry = cache.get(ch.url)
         status = str(entry.get("status", "")) if entry else ""
-        is_hard_dead = status in PERMANENT_FAIL_STATUSES or status.startswith(
-            ("http_4", "seg_http_4")
-        )
+        is_hard_dead = status in DEAD_CACHE_STATUSES
         if entry and is_hard_dead and now - float(entry.get("checked_at", 0)) < dead_ttl:
             skipped_dead += 1
             continue

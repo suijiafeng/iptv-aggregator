@@ -1,0 +1,187 @@
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from iptv.parser import parse_playlist
+from iptv.source_policy import stream_url_allowed
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ParserAndPolicyTests(unittest.TestCase):
+    def test_m3u_preserves_commas_in_metadata_and_name(self):
+        channels = parse_playlist(
+            '\ufeff#EXTM3U\n#EXTINF:-1 tvg-name="News, World" group-title="A, B",News, Live\n'
+            'https://example.com/live.m3u8\n',
+            "fallback",
+        )
+        self.assertEqual([(ch.group, ch.tvg_name, ch.name) for ch in channels], [
+            ("A, B", "News, World", "News, Live"),
+        ])
+
+    def test_hls_playlist_is_not_a_channel_catalog(self):
+        self.assertEqual(parse_playlist(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nhttps://example.com/seg.ts\n", "g"
+        ), [])
+
+    def test_public_urls_only_by_default(self):
+        rejected = (
+            "http://127.0.0.1:21905/relay/a.m3u8",
+            "http://[::1]:1905/a.m3u8",
+            "http://192.168.1.12:1905/a.m3u8",
+            "http://home.local/a.m3u8",
+            "http://10.5/a.m3u8",
+            "http://[::ffff:127.0.0.1]/a.m3u8",
+            "https://example.com:bad/a.m3u8",
+            "file:///tmp/a.m3u8",
+            "https://user:secret@example.com/a.m3u8",
+        )
+        for url in rejected:
+            with self.subTest(url=url):
+                self.assertFalse(stream_url_allowed(url))
+        self.assertTrue(stream_url_allowed("https://example.com/a.m3u8"))
+        self.assertTrue(stream_url_allowed("http://192.168.1.12:1905/a.m3u8", allow_private=True))
+        self.assertFalse(stream_url_allowed("file:///tmp/a.m3u8", allow_private=True))
+
+
+class CliPublishTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name)
+        self.source = self.path / "upstream.m3u"
+        self.output = self.path / "out"
+        self.config = {
+            "sources": [{"url": str(self.source)}],
+            "min_channels_to_write": 1,
+            "min_channel_retention_ratio": 0.6,
+            "max_sources_per_channel": 5,
+        }
+
+    def run_aggregator(self, entries, *flags):
+        self.source.write_text("#EXTM3U\n" + "".join(
+            f"#EXTINF:-1,{name}\n{url}\n" for name, url in entries
+        ), encoding="utf-8")
+        config_file = self.path / "sources.json"
+        config_file.write_text(json.dumps(self.config), encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, str(ROOT / "merge_iptv.py"), "-c", str(config_file), "-o", str(self.output), *flags],
+            check=True, capture_output=True, text=True,
+        ).stdout
+
+    def test_loopback_not_exported_to_either_format(self):
+        self.run_aggregator([
+            ("local", "http://127.0.0.1:21905/proxy/local.m3u8"),
+            ("public", "https://example.com/public.m3u8"),
+        ])
+        for name in ("playlist.m3u", "playlist.txt"):
+            data = (self.output / name).read_text(encoding="utf-8")
+            self.assertNotIn("127.0.0.1", data)
+            self.assertIn("https://example.com/public.m3u8", data)
+
+    def test_backup_urls_cannot_hide_channel_loss(self):
+        self.config["min_channels_to_write"] = 4
+        self.run_aggregator([
+            (name, f"https://example.com/{idx}.m3u8")
+            for idx, name in enumerate(("Alpha", "Bravo", "Charlie", "Delta"))
+        ])
+        paths = (self.output / "playlist.m3u", self.output / "playlist.txt")
+        originals = [p.read_bytes() for p in paths]
+        result = self.run_aggregator([
+            ("Alpha", f"https://example.net/{idx}.m3u8") for idx in range(5)
+        ])
+        self.assertIn("已保留原有输出文件", result)
+        self.assertEqual([p.read_bytes() for p in paths], originals)
+
+    def test_first_run_does_not_publish_an_empty_list(self):
+        result = self.run_aggregator([("local", "http://localhost:1905/a.m3u8")])
+        self.assertIn("未生成低质量订阅", result)
+        self.assertFalse(self.output.exists())
+
+    def test_export_with_snapshot_sized_mix(self):
+        entries = [
+            (f"Channel {idx}", f"http://127.0.0.1:21905/relay/{idx}.m3u8")
+            for idx in range(472)
+        ] + [
+            (f"Channel {idx}", f"https://example.com/{idx}.m3u8")
+            for idx in range(472, 624)
+        ]
+        result = self.run_aggregator(entries)
+        self.assertIn("已排除 472 条", result)
+        text = (self.output / "playlist.m3u").read_text(encoding="utf-8")
+        self.assertEqual(len(parse_playlist(text, "fallback")), 152)
+
+    def test_checked_run_with_local_hls(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                manifest = self.path == "/channel.m3u8"
+                data = b"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\n/segment.ts\n" if manifest else bytes(20000)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl" if manifest else "video/MP2T")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.config["allow_private_streams"] = True
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            url = f"http://127.0.0.1:{server.server_port}/channel.m3u8"
+            try:
+                self.run_aggregator([("Test HLS", url)], "--check", "--no-cache")
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertIn(url, (self.output / "playlist.m3u").read_text(encoding="utf-8"))
+
+    def test_checked_export_sorts_only_playable_channels(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/down.m3u8":
+                    self.send_error(404)
+                    return
+                if self.path.endswith(".m3u8"):
+                    data = f"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\n{self.path.removesuffix('.m3u8')}.ts\n".encode()
+                else:
+                    data = self.path.encode().ljust(20000, b"0")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.config["allow_private_streams"] = True
+        self.config["channel_group_mapping"] = {"央视频道": ["cctv"]}
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            root = f"http://127.0.0.1:{server.server_port}"
+            try:
+                self.run_aggregator([
+                    ("CCTV10", root + "/ten.m3u8"),
+                    ("CCTV1", root + "/down.m3u8"),
+                    ("CCTV2", root + "/two.m3u8"),
+                ], "--check", "--no-cache")
+            finally:
+                server.shutdown()
+                thread.join()
+        for name in ("playlist.m3u", "playlist.txt"):
+            with self.subTest(format=name):
+                rows = parse_playlist((self.output / name).read_text(encoding="utf-8"), "fallback")
+                self.assertEqual([row.name for row in rows], ["CCTV2", "CCTV10"])
+
+    def test_private_mode_can_keep_lan_urls(self):
+        self.config["allow_private_streams"] = True
+        self.run_aggregator([("local", "http://192.168.1.20:1905/relay/a.m3u8")])
+        self.assertIn("192.168.1.20", (self.output / "playlist.m3u").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()
