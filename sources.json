@@ -15,6 +15,7 @@
   "dead_cache_hours": 168,
   "min_channels_to_write": 50,
   "min_channel_retention_ratio": 0.60,
+  "min_group_retention_ratio": 0.60,
   "allow_private_streams": false,
   "cache_file": "output/stream_cache.json",
   "exclude_keywords": [

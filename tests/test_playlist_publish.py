@@ -98,6 +98,23 @@ class CliPublishTests(unittest.TestCase):
         self.assertIn("已保留原有输出文件", result)
         self.assertEqual([p.read_bytes() for p in paths], originals)
 
+    def test_new_channels_cannot_hide_loss_of_an_entire_group(self):
+        regional = self.path / "regional.m3u"
+        self.config["sources"].append({"name": "Regional", "url": str(regional), "default_group": "港澳台"})
+        self.config["group_mapping"] = {"港澳台": ["港澳台"]}
+        regional.write_text("#EXTM3U\n#EXTINF:-1,区域综合\nhttps://example.com/regional\n", encoding="utf-8")
+        self.run_aggregator([("Alpha", "https://example.com/alpha")])
+        paths = (self.output / "playlist.m3u", self.output / "playlist.txt")
+        originals = [path.read_bytes() for path in paths]
+
+        regional.write_text("<html>Upstream error</html>", encoding="utf-8")
+        result = self.run_aggregator([
+            ("Alpha", "https://example.com/alpha"), ("Bravo", "https://example.com/bravo"),
+        ])
+        self.assertIn("[WARN] Regional: 上游响应中没有解析到频道", result)
+        self.assertIn("港澳台 0/1", result)
+        self.assertEqual([path.read_bytes() for path in paths], originals)
+
     def test_first_run_does_not_publish_an_empty_list(self):
         result = self.run_aggregator([("local", "http://localhost:1905/a.m3u8")])
         self.assertIn("未生成低质量订阅", result)

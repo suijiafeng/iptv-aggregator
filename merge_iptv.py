@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from urllib.error import HTTPError
 
 from iptv import (
     Channel,
@@ -41,6 +42,9 @@ def collect_channels(config: dict[str, object]) -> list[Channel]:
         try:
             content = fetch_text(src["url"])
             parsed = parse_playlist(content, default_group)
+            if not parsed:
+                print(f"[WARN] {name}: 上游响应中没有解析到频道")
+                continue
             if filter_lang and (allowed_groups or allowed_languages):
                 before = len(parsed)
                 parsed = [
@@ -48,10 +52,14 @@ def collect_channels(config: dict[str, object]) -> list[Channel]:
                     for ch in parsed
                     if is_allowed_channel(ch, allowed_groups, allowed_languages)
                 ]
-                print(f"[OK] {name}: 解析 {before} 条，语言/地区过滤后保留 {len(parsed)} 条")
+                status = "OK" if parsed else "WARN"
+                print(f"[{status}] {name}: 解析 {before} 条，语言/地区过滤后保留 {len(parsed)} 条")
             else:
                 print(f"[OK] {name}: 解析到 {len(parsed)} 条频道")
             all_channels.extend(parsed)
+        except HTTPError as exc:
+            exc.close()
+            print(f"[WARN] {name}: 拉取失败 (HTTP {exc.code})")
         except Exception as exc:
             print(f"[WARN] {name}: 拉取失败 ({exc})")
     return all_channels
@@ -151,6 +159,7 @@ def main() -> None:
         previous,
         min_lines=int(config.get("min_channels_to_write", 50)),
         min_ratio=float(config.get("min_channel_retention_ratio", 0.60)),
+        min_group_ratio=float(config.get("min_group_retention_ratio", 0.60)),
         aliases=alias_lookup,
     )
     if warning:
