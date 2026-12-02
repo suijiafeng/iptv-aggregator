@@ -10,6 +10,9 @@ from .models import ATTR_RE, USER_AGENT, Channel, extract_quality
 
 
 _EXTINF_SEPARATOR = re.compile(r'^(?:[^",]|"[^"]*")*,')
+_CHANNEL_ATTR_START = r'(?:tvg-[\w-]+|group-title)="'
+_MISPLACED_ATTRS = re.compile(rf',\s*(?={_CHANNEL_ATTR_START})((?:[\w-]+="[^"]*"\s*)+),(.*)$')
+_NESTED_TVG_NAME = re.compile(rf'\stvg-name="(?={_CHANNEL_ATTR_START})')
 _HLS_TAGS = ("#EXT-X-STREAM-INF:", "#EXT-X-TARGETDURATION:", "#EXT-X-MEDIA-SEQUENCE:")
 
 
@@ -25,6 +28,28 @@ def fetch_text(source: str, timeout: int = 15) -> str:
     return raw.decode("utf-8", errors="ignore")
 
 
+def _parse_extinf(line: str) -> tuple[str, dict[str, str]]:
+    separator = _EXTINF_SEPARATOR.match(line)
+    if not separator:
+        return "未知频道", dict(ATTR_RE.findall(line))
+
+    header = line[: separator.end() - 1]
+    name = line[separator.end() :].strip()
+    attrs = dict(ATTR_RE.findall(header))
+
+    # Some feeds put an extra comma before the attributes. Older output may
+    # also have copied those attributes into quoted fields in the outer header.
+    misplaced = _MISPLACED_ATTRS.match(line, separator.end() - 1) if not attrs else None
+    if nested := _NESTED_TVG_NAME.search(header):
+        misplaced = _MISPLACED_ATTRS.search(line, nested.end())
+    if misplaced:
+        meta, display_name = misplaced.groups()
+        recovered = dict(ATTR_RE.findall(meta))
+        return display_name.strip() or recovered.get("tvg-name") or "未知频道", recovered
+
+    return name, attrs
+
+
 def parse_m3u(content: str, default_group: str) -> list[Channel]:
     """解析标准 M3U / M3U8 文本。"""
     channels: list[Channel] = []
@@ -37,11 +62,7 @@ def parse_m3u(content: str, default_group: str) -> list[Channel]:
 
     for line in lines:
         if line.startswith("#EXTINF:"):
-            separator = _EXTINF_SEPARATOR.match(line)
-            comma_idx = separator.end() - 1 if separator else -1
-            meta_part = line[:comma_idx] if comma_idx != -1 else line
-            pending_name = line[comma_idx + 1 :].strip() if comma_idx != -1 else "未知频道"
-            pending_meta = dict(ATTR_RE.findall(meta_part))
+            pending_name, pending_meta = _parse_extinf(line)
         elif line.startswith("#"):
             continue
         elif pending_meta is not None:

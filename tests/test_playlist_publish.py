@@ -7,6 +7,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from iptv.models import Channel
 from iptv.parser import parse_playlist
 from iptv.source_policy import stream_url_allowed
 
@@ -23,6 +24,26 @@ class ParserAndPolicyTests(unittest.TestCase):
         self.assertEqual([(ch.group, ch.tvg_name, ch.name) for ch in channels], [
             ("A, B", "News, World", "News, Live"),
         ])
+
+    def test_m3u_recovers_metadata_after_an_extra_comma(self):
+        url = "https://example.com/live.m3u8"
+        misplaced = (
+            'tvg-id="channel" tvg-name="News, World" tvg-logo="https://example.com/logo.png" '
+            'group-title="A, B" tvg-language="en",News, Live'
+        )
+        previously_written = Channel(
+            misplaced, url, "Fallback", tvg_id='tvgid="channel"', tvg_name=misplaced,
+        ).to_extinf()
+
+        for entry in (f"#EXTINF:-1,{misplaced}\n{url}", previously_written):
+            with self.subTest(entry=entry):
+                channel, = parse_playlist(f"#EXTM3U\n{entry}\n", "Fallback")
+                self.assertEqual(channel.name, "News, Live")
+                self.assertEqual(channel.tvg_name, "News, World")
+                self.assertEqual(channel.tvg_id, "channel")
+                self.assertEqual(channel.tvg_logo, "https://example.com/logo.png")
+                self.assertEqual(channel.group, "A, B")
+                self.assertEqual(channel.extra_attrs, {"tvg-language": "en"})
 
     def test_hls_playlist_is_not_a_channel_catalog(self):
         self.assertEqual(parse_playlist(
