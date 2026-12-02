@@ -201,6 +201,8 @@ def rank_and_select(
     grouped_by_channel: dict[str, list[tuple[Channel, CheckResult]]] = {}
     order_keys: list[str] = []
     for ch, res in candidates:
+        if res.playback_url:
+            ch.url = res.playback_url
         if res.detected_quality:
             ch.quality = res.detected_quality
         key = normalize_channel_key(ch.name, alias_lookup=alias_lookup)

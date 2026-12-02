@@ -61,3 +61,4 @@ class CheckResult:
     speed_kbps: float = 0.0
     hops: int = 1
     stability_streak: int = 0
+    playback_url: str = ""

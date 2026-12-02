@@ -156,6 +156,44 @@ class CliPublishTests(unittest.TestCase):
                 thread.join()
         self.assertIn(url, (self.output / "playlist.m3u").read_text(encoding="utf-8"))
 
+    def test_checked_export_uses_the_working_hls_variant_in_both_formats(self):
+        responses = {
+            "/master.m3u8": b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n/bad.m3u8\n"
+                            b"#EXT-X-STREAM-INF:BANDWIDTH=2000\n/good.m3u8\n",
+            "/good.m3u8": b"#EXTM3U\n#EXTINF:6,\n/good.ts\n",
+            "/good.ts": bytes(20000),
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                data = responses.get(self.path)
+                if data is None:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.config["allow_private_streams"] = True
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            root = f"http://127.0.0.1:{server.server_port}"
+            try:
+                self.run_aggregator([("Channel", root + "/master.m3u8")], "--check", "--no-cache")
+            finally:
+                server.shutdown()
+                thread.join()
+
+        for extension in ("m3u", "txt"):
+            path = self.output / f"playlist.{extension}"
+            rows = parse_playlist(path.read_text(encoding="utf-8"), "fallback")
+            self.assertEqual([row.url for row in rows], [root + "/good.m3u8"])
+
     def test_checked_export_sorts_only_playable_channels(self):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):

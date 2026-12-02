@@ -14,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 from .dedup import normalize_channel_key
@@ -22,6 +23,8 @@ from .models import USER_AGENT, Channel, CheckResult
 AUDIO_EXT_RE = re.compile(r"\.(mp3|aac|ogg|flac|m4a|wav|opus|pls|wma)$", re.I)
 STATIC_VOD_EXT_RE = re.compile(r"\.(mp4|mkv|avi|mov|wmv|webm)$", re.I)
 HLS_RESOLUTION_RE = re.compile(r"RESOLUTION\s*=\s*(\d+)x(\d+)", re.I)
+HLS_ATTRIBUTE_RE = re.compile(r'([A-Z0-9-]+)=(?:"([^"]*)"|([^,]*))(?:,|$)', re.I)
+HLS_RENDITION_TYPES = ("AUDIO", "VIDEO", "SUBTITLES", "CLOSED-CAPTIONS")
 JSON_OBJ_START_RE = re.compile(rb'^\{\s*"')
 
 # Only cache a missing root resource for the full TTL. A child playlist or
@@ -36,8 +39,9 @@ NON_MEDIA_CONTENT_TYPES = (
     "image/",
 )
 MAX_HLS_VARIANTS = 3
-MAX_HLS_REQUESTS = 6
+MAX_HLS_REQUESTS = 12
 MAX_HLS_DEPTH = 2
+HLS_PLAYLIST_BYTES = 65536
 MEDIA_PROBE_BYTES = 16384
 MEDIA_PROBE_RANGE = f"bytes=0-{MEDIA_PROBE_BYTES - 1}"
 
@@ -56,6 +60,7 @@ def _open_with_range_fallback(
         return resp, (time.monotonic() - start) * 1000.0
     except urllib.error.HTTPError as err:
         if use_range and err.code == 416:
+            err.close()
             retry_req = urllib.request.Request(url, method="GET", headers={"User-Agent": USER_AGENT})
             start = time.monotonic()
             resp = urllib.request.urlopen(retry_req, timeout=timeout)
@@ -194,7 +199,7 @@ def verify_with_ffprobe(
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         probes = list(
             pool.map(
-                lambda item: probe_stream_with_ffprobe(item[1].final_url or item[0].url, timeout),
+                lambda item: probe_stream_with_ffprobe(item[1].playback_url or item[0].url, timeout),
                 candidates,
             )
         )
@@ -229,28 +234,101 @@ def _get_response_total_bytes(resp: object) -> int | None:
     return None
 
 
-def _hls_uris(playlist_text: str, base_url: str) -> tuple[list[tuple[str, str]], bool]:
-    """Read variant (URI, quality) pairs only after STREAM-INF; otherwise read the first segment."""
-    lines = [line.strip().lstrip("\ufeff") for line in playlist_text.splitlines()]
-    is_master = any(line.upper().startswith("#EXT-X-STREAM-INF:") for line in lines)
-    pending = False
-    pending_quality = ""
-    seen: set[str] = set()
-    uris: list[tuple[str, str]] = []
+def _hls_attributes(line: str) -> dict[str, str]:
+    return {
+        name.upper(): quoted or bare
+        for name, quoted, bare in HLS_ATTRIBUTE_RE.findall(line.partition(":")[2])
+    }
+
+
+def _can_pin_hls_url(source_url: str, target_url: str) -> bool:
+    """Only publish a child on the same origin, without a query or credentials."""
+    source, target = map(urllib.parse.urlsplit, (source_url, target_url))
+    return (
+        (source.scheme, source.netloc.lower()) == (target.scheme, target.netloc.lower())
+        and not (source.query or target.query or target.fragment or target.username or target.password)
+    )
+
+
+def _probe_hls_master(
+    lines: list[str],
+    base_url: str,
+    timeout: float,
+    max_latency_ms: int,
+    depth: int,
+    remaining: list[int],
+    *,
+    can_pin: bool,
+) -> CheckResult:
+    variants: list[tuple[str, dict[str, str], str]] = []
+    renditions: dict[tuple[str, str], list[str]] = {}
+    pending: str | None = None
+    requires_master = False
     for line in lines:
-        if line.upper().startswith("#EXT-X-STREAM-INF:"):
-            pending = True
-            pending_quality = _quality_from_stream_inf(line)
-        elif line and not line.startswith("#") and (pending or not is_master):
-            uri = urllib.parse.urljoin(base_url, line)
-            if uri not in seen:
-                seen.add(uri)
-                uris.append((uri, pending_quality if is_master else ""))
-            pending = False
-            pending_quality = ""
-            if len(uris) >= (MAX_HLS_VARIANTS if is_master else 1):
-                break
-    return uris, is_master
+        tag = line.partition(":")[0].upper()
+        if tag == "#EXT-X-STREAM-INF":
+            pending = line
+        elif tag == "#EXT-X-MEDIA":
+            attrs = _hls_attributes(line)
+            renditions.setdefault((attrs.get("TYPE", ""), attrs.get("GROUP-ID", "")), []).append(
+                attrs.get("URI", "")
+            )
+        elif tag == "#EXT-X-SESSION-KEY":
+            requires_master = True
+        elif line and not line.startswith("#") and pending is not None:
+            variants.append((
+                line, _hls_attributes(pending), _quality_from_stream_inf(pending),
+            ))
+            pending = None
+
+    if not variants:
+        return CheckResult(False, float("inf"), "m3u8_no_segment", final_url=base_url)
+
+    best: CheckResult | None = None
+    failure: CheckResult | None = None
+    checked_renditions: dict[tuple[str, str], bool] = {}
+    for path, attrs, quality in variants[:MAX_HLS_VARIANTS]:
+        if remaining[0] == 0:
+            failure = CheckResult(False, float("inf"), "hls_request_limit")
+            break
+        result = _probe_hls_uri(path, True, base_url, timeout, max_latency_ms, depth, remaining)
+        if not result.ok:
+            failure = result
+            continue
+
+        if not result.detected_quality:
+            result.detected_quality = quality
+        referenced = [
+            (kind, attrs[kind]) for kind in HLS_RENDITION_TYPES
+            if attrs.get(kind) and attrs[kind].upper() != "NONE"
+        ]
+        if can_pin and not requires_master and not referenced and len(variants) > 1:
+            uri = urllib.parse.urljoin(base_url, path)
+            if _can_pin_hls_url(base_url, uri) and _can_pin_hls_url(uri, result.final_url):
+                return replace(result, playback_url=result.final_url)
+
+        for key in referenced:
+            if key in checked_renditions:
+                continue
+            checked_renditions[key] = key in renditions and all(
+                (not track and key[0] != "SUBTITLES") or (
+                    track and _probe_hls_uri(
+                        track, True, base_url, timeout, max_latency_ms, depth, remaining, media_type=key[0],
+                    ).ok
+                )
+                for track in renditions[key]
+            )
+        if not all(checked_renditions[key] for key in referenced):
+            failure = CheckResult(False, float("inf"), "hls_unavailable_rendition")
+            continue
+        if best is None:
+            best = result
+
+    if best is not None and failure is None and len(variants) <= MAX_HLS_VARIANTS and pending is None:
+        return replace(best, final_url=base_url)
+    if best is not None:
+        return CheckResult(False, float("inf"), "hls_incomplete_master", final_url=base_url)
+    return failure or CheckResult(False, float("inf"), "hls_incomplete_master", final_url=base_url)
 
 
 def _probe_hls_segment(
@@ -260,58 +338,66 @@ def _probe_hls_segment(
     max_latency_ms: int,
     depth: int = 0,
     remaining: list[int] | None = None,
+    *,
+    can_pin: bool = False,
+    media_type: str = "VIDEO",
 ) -> CheckResult:
-    """Probe a media segment, falling back across a bounded number of variants."""
+    """Probe a media segment or a playable HLS master within the request budget."""
     upper_text = playlist_text.upper()
     if "#EXT-X-ENDLIST" in upper_text or "#EXT-X-PLAYLIST-TYPE:VOD" in upper_text:
         return CheckResult(False, float("inf"), "m3u8_vod_endlist", final_url=base_url)
 
-    uris, is_master = _hls_uris(playlist_text, base_url)
-    if not uris:
-        return CheckResult(False, float("inf"), "m3u8_no_segment", final_url=base_url)
     if remaining is None:
         remaining = [MAX_HLS_REQUESTS]
 
-    failure = CheckResult(False, float("inf"), "hls_request_limit", final_url=base_url)
-    for uri, variant_quality in uris:
-        if remaining[0] == 0:
-            break
-        result = _probe_hls_uri(
-            uri, is_master, base_url, timeout, max_latency_ms, depth, remaining
+    lines = [line.strip().lstrip("\ufeff") for line in playlist_text.splitlines()]
+    if "#EXT-X-STREAM-INF:" in upper_text:
+        return _probe_hls_master(
+            lines, base_url, timeout, max_latency_ms, depth, remaining, can_pin=can_pin,
         )
-        if result.ok:
-            if variant_quality and not result.detected_quality:
-                result.detected_quality = variant_quality
-            return result
-        failure = result
-    return failure
+    segment = next((line for line in lines if line and not line.startswith("#")), "")
+    if not segment:
+        return CheckResult(False, float("inf"), "m3u8_no_segment", final_url=base_url)
+    return _probe_hls_uri(
+        segment, False, base_url, timeout, max_latency_ms, depth, remaining, media_type=media_type,
+    )
 
 
 def _probe_hls_uri(
-    next_uri: str,
-    is_master: bool,
+    path: str,
+    expect_playlist: bool,
     base_url: str,
     timeout: float,
     max_latency_ms: int,
     depth: int,
     remaining: list[int],
+    *,
+    media_type: str = "VIDEO",
 ) -> CheckResult:
+    if remaining[0] == 0:
+        return CheckResult(False, float("inf"), "hls_request_limit", final_url=base_url)
+    try:
+        next_uri = urllib.parse.urljoin(base_url, path)
+    except ValueError:
+        return CheckResult(False, 0.0, "invalid_hls_uri", final_url=base_url)
     if not next_uri.startswith(("http://", "https://")):
         return CheckResult(False, 0.0, "unsupported_hls_uri", final_url=base_url)
 
-    looks_like_playlist = is_master or ".m3u8" in next_uri.lower().split("?", 1)[0]
+    looks_like_playlist = expect_playlist or ".m3u8" in next_uri.lower().split("?", 1)[0]
     if looks_like_playlist:
         if depth >= MAX_HLS_DEPTH:
             return CheckResult(False, float("inf"), "hls_depth_limit", final_url=base_url)
         remaining[0] -= 1
-        req = urllib.request.Request(next_uri, method="GET", headers={"User-Agent": USER_AGENT})
         start = time.monotonic()
         try:
+            req = urllib.request.Request(next_uri, method="GET", headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read(16384)
+                raw = resp.read(HLS_PLAYLIST_BYTES + 1)
                 variant_ms = (time.monotonic() - start) * 1000.0
                 if not raw:
                     return CheckResult(False, variant_ms, "seg_empty")
+                if len(raw) > HLS_PLAYLIST_BYTES:
+                    return CheckResult(False, variant_ms, "hls_playlist_too_large")
                 if variant_ms > max_latency_ms:
                     return CheckResult(False, variant_ms, "seg_slow")
                 body = raw.decode("utf-8-sig", errors="ignore").lstrip()
@@ -319,28 +405,25 @@ def _probe_hls_uri(
                     return CheckResult(False, variant_ms, "invalid_hls_variant")
                 variant_url = resp.geturl()
             child = _probe_hls_segment(
-                body, variant_url, timeout, max_latency_ms, depth + 1, remaining
+                body, variant_url, timeout, max_latency_ms, depth + 1, remaining, media_type=media_type,
             )
             total_ms = variant_ms + child.latency_ms
             total_hops = 1 + child.hops
             if child.ok and total_ms > max_latency_ms * total_hops:
                 return CheckResult(False, total_ms, "seg_slow", final_url=child.final_url or variant_url)
-            return CheckResult(
-                child.ok,
-                total_ms,
-                child.status,
+            return replace(
+                child,
+                latency_ms=total_ms,
                 final_url=child.final_url or variant_url,
-                content_hash=child.content_hash,
-                detected_quality=child.detected_quality,
-                speed_kbps=child.speed_kbps,
                 hops=total_hops,
             )
         except urllib.error.HTTPError as err:
+            err.close()
             return CheckResult(False, float("inf"), f"seg_http_{err.code}")
         except Exception:
             return CheckResult(False, float("inf"), "seg_error")
 
-    if _is_audio_only_url(next_uri):
+    if media_type == "VIDEO" and _is_audio_only_url(next_uri):
         return CheckResult(False, 0.0, "audio_only", final_url=base_url)
 
     remaining[0] -= 1
@@ -349,12 +432,13 @@ def _probe_hls_uri(
         with resp:
             if not (200 <= resp.status < 400):
                 return CheckResult(False, float("inf"), f"seg_http_{resp.status}")
-            if _is_audio_only_response(resp):
+            if media_type == "VIDEO" and _is_audio_only_response(resp):
                 return CheckResult(False, float("inf"), "audio_only", final_url=base_url)
-            if _is_non_media_response(resp):
+            non_media = _is_non_media_response(resp)
+            if non_media and media_type != "SUBTITLES":
                 return CheckResult(False, float("inf"), "seg_non_media", final_url=base_url)
             total_bytes = _get_response_total_bytes(resp)
-            if total_bytes is not None and total_bytes < 16 * 1024:
+            if media_type == "VIDEO" and total_bytes is not None and total_bytes < 16 * 1024:
                 return CheckResult(False, float("inf"), "seg_tiny_file")
             read_start = time.monotonic()
             seg_chunk = resp.read(MEDIA_PROBE_BYTES)
@@ -364,6 +448,8 @@ def _probe_hls_uri(
                 return CheckResult(False, seg_ms, "seg_empty")
             if _is_html_error(seg_chunk):
                 return CheckResult(False, seg_ms, "seg_html_error")
+            if non_media and not seg_chunk.removeprefix(b"\xef\xbb\xbf").startswith(b"WEBVTT"):
+                return CheckResult(False, seg_ms, "seg_non_media")
             if seg_ms > max_latency_ms:
                 return CheckResult(False, seg_ms, "seg_slow")
             return CheckResult(
@@ -376,6 +462,7 @@ def _probe_hls_uri(
                 hops=1,
             )
     except urllib.error.HTTPError as err:
+        err.close()
         return CheckResult(False, float("inf"), f"seg_http_{err.code}")
     except Exception:
         return CheckResult(False, float("inf"), "seg_error")
@@ -401,7 +488,8 @@ def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
             if _is_static_vod_url(final_url):
                 return CheckResult(False, 0.0, "static_vod", final_url=final_url)
             read_start = time.monotonic()
-            chunk = resp.read(16384 if is_m3u8_url else MEDIA_PROBE_BYTES)
+            sample_limit = HLS_PLAYLIST_BYTES + 1 if is_m3u8_url else MEDIA_PROBE_BYTES
+            chunk = resp.read(sample_limit)
             read_seconds = time.monotonic() - read_start
             elapsed_ms = ttfb_ms + read_seconds * 1000.0
             if not chunk:
@@ -415,20 +503,24 @@ def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
             if elapsed_ms > max_latency_ms:
                 return CheckResult(False, elapsed_ms, "slow")
             if is_hls_body:
+                total_bytes = _get_response_total_bytes(resp)
+                if len(chunk) > HLS_PLAYLIST_BYTES or (
+                    len(chunk) == sample_limit and (total_bytes is None or total_bytes > len(chunk))
+                ):
+                    return CheckResult(False, elapsed_ms, "hls_playlist_too_large", final_url=final_url)
                 playlist_text = chunk.decode("utf-8-sig", errors="ignore")
-                seg = _probe_hls_segment(playlist_text, final_url, timeout, max_latency_ms)
+                seg = _probe_hls_segment(
+                    playlist_text, final_url, timeout, max_latency_ms,
+                    can_pin=_can_pin_hls_url(url, final_url),
+                )
                 total_ms = elapsed_ms + seg.latency_ms
                 total_hops = 1 + seg.hops
                 if seg.ok and total_ms > max_latency_ms * total_hops:
                     return CheckResult(False, total_ms, "slow", final_url=seg.final_url or final_url)
-                return CheckResult(
-                    seg.ok,
-                    total_ms,
-                    seg.status,
+                return replace(
+                    seg,
+                    latency_ms=total_ms,
                     final_url=seg.final_url or final_url,
-                    content_hash=seg.content_hash,
-                    detected_quality=seg.detected_quality,
-                    speed_kbps=seg.speed_kbps,
                     hops=total_hops,
                 )
             if _is_non_media_response(resp):
@@ -446,6 +538,7 @@ def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
                 hops=1,
             )
     except urllib.error.HTTPError as err:
+        err.close()
         return CheckResult(False, float("inf"), f"http_{err.code}")
     except Exception:
         return CheckResult(False, float("inf"), "error")
