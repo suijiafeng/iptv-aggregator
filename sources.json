@@ -248,13 +248,6 @@
       "enabled": true
     },
     {
-      "name": "CCSH/IPTV 精简版",
-      "url": "https://gh-proxy.com/raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/live_lite.m3u",
-      "default_group": "国内频道",
-      "filter_language": false,
-      "enabled": false
-    },
-    {
       "name": "ChinaIPTV 自动更新",
       "url": "https://gh-proxy.com/raw.githubusercontent.com/hujingguang/ChinaIPTV/main/cnTV_AutoUpdate.m3u8",
       "default_group": "国内频道",
@@ -294,14 +287,14 @@
       "url": "https://gh-proxy.com/raw.githubusercontent.com/iptv-org/iptv/refs/heads/master/streams/hk.m3u",
       "default_group": "港澳台",
       "filter_language": false,
-      "enabled": false
+      "enabled": true
     },
     {
       "name": "澳门频道 (iptv-org)",
       "url": "https://gh-proxy.com/raw.githubusercontent.com/iptv-org/iptv/refs/heads/master/streams/mo.m3u",
       "default_group": "港澳台",
       "filter_language": false,
-      "enabled": false
+      "enabled": true
     },
     {
       "name": "台湾频道 (iptv-org)",
