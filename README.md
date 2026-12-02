@@ -30,6 +30,7 @@ python3 merge_iptv.py --check
 - 公开订阅默认排除回环和常见局域网地址。静态 M3U 快照里的 `127.0.0.1` 线路不能直接供其他设备播放。
 - 用 iPTV 这类实时解析服务时，把可访问的实例订阅地址（例如 `http://192.168.1.20:1905/interface.m3u`）作为 `sources` 的上游，而不是导入旧快照。聚合器和播放器都要能访问该实例。仅用于家庭内网时，可以在单独的本地配置里设 `allow_private_streams: true`，不要发布这份内网输出。
 - 有效线路低于 `min_channels_to_write`、独立频道总数低于 `min_channel_retention_ratio`，或任一旧分组保留的原有频道比例低于 `min_group_retention_ratio` 时，保留已有的 M3U 和 TXT。两个比例默认都是 60%。确认要主动缩减频道或调整分组时，可在该次运行将对应比例设为 `0`。
+- 同一频道按规范化名称和 `channel_aliases` 识别，测速前归到统一分组。`channel_filter_exceptions` 给指定频道豁免指定黑名单词。节目单 ID 发生跨频道冲突时，仅保留可通过频道名确认归属的绑定。
 
 ## 测速与重试
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from .dedup import normalize_channel_key, to_simplified
+from .dedup import CCTV_CHANNEL_KEY_RE, normalize_channel_key, to_simplified
 from .models import Channel
 
 DATE_PLACEHOLDER_RE = re.compile(r"^\d{4}[-/年]\d{1,2}[-/月]\d{1,2}(?:[\sT]\d{1,2}:\d{2}(?::\d{2})?)?$")
@@ -51,11 +51,19 @@ def normalize_group(
     ch: Channel,
     group_mapping: dict[str, list[str]],
     channel_group_mapping: dict[str, list[str]] | None = None,
+    *,
+    alias_lookup: dict[str, str] | None = None,
+    canonical_names: dict[str, str] | None = None,
 ) -> str:
-    """先按原分组名、再按频道名关键词归并到标准分组，各省市频道统一归入地方频道。"""
+    """按频道身份、频道名和上游分组归并到标准分组。"""
+    identity = normalize_channel_key(ch.name, alias_lookup)
+    if CCTV_CHANNEL_KEY_RE.fullmatch(identity):
+        return "央视频道"
+
     cleaned = to_simplified(clean_group_name(ch.group))
     group_lower = cleaned.lower()
-    simp_name = to_simplified(ch.name.strip())
+    name = (canonical_names or {}).get(identity, ch.name)
+    simp_name = to_simplified(name.strip())
 
     # 1. 先按原分组名匹配标准分组或省市分组（各省市统一归入「地方频道」）
     mapped_by_group: str | None = None
@@ -79,17 +87,17 @@ def normalize_group(
     if (mapped_by_group is None or mapped_by_group == "港澳台") and _is_province_text(simp_name):
         return "地方频道"
 
-    # 4. 纯英文/日文频道名若仅因上游 group 含 China 被划入「地方频道」，改归「国际海外」
+    # 外语频道若因上游分组被划入「地方频道」，改归「国际海外」。
     if mapped_by_group == "地方频道" and not re.search(r"[\u4e00-\u9fff]", simp_name):
         return "国际海外"
 
     if mapped_by_group is not None:
         return mapped_by_group
 
-    # 4. 最终兜底：未命中的陌生上游分组名不再散落成杂乱分组
+    # 未命中的上游分组使用频道名称判断。
     if cleaned == "地方频道":
         return "地方频道"
-    if re.search(r"[\u3040-\u30ff]", ch.name) or not re.search(r"[\u4e00-\u9fff]", ch.name):
+    if re.search(r"[\u3040-\u30ff]", name) or not re.search(r"[\u4e00-\u9fff]", name):
         return "国际海外"
     return "特色频道"
 
@@ -130,26 +138,44 @@ def filter_excluded_channels(
     exclude_groups: set[str],
     group_mapping: dict[str, list[str]] | None = None,
     channel_group_mapping: dict[str, list[str]] | None = None,
+    *,
+    alias_lookup: dict[str, str] | None = None,
+    canonical_names: dict[str, str] | None = None,
+    filter_exceptions: dict[str, list[str]] | None = None,
 ) -> list[Channel]:
     """测速前先按黑名单关键词、原分组名及归并后分组名剔除不需要的频道，避免浪费测速耗时。"""
-    exclude_group_list = [to_simplified(g) for g in exclude_groups]
-    exclude_kw_list = [to_simplified(kw) for kw in exclude_keywords]
+    exclude_group_list = [to_simplified(g).strip().lower() for g in exclude_groups]
+    exclude_kw_list = [to_simplified(kw).strip().lower() for kw in exclude_keywords]
+    exceptions_by_key = {
+        normalize_channel_key(name, alias_lookup): {to_simplified(term).strip().lower() for term in terms}
+        for name, terms in (filter_exceptions or {}).items()
+    }
     result: list[Channel] = []
     for ch in channels:
         raw_name = ch.name.strip()
         if DATE_PLACEHOLDER_RE.match(raw_name) or RELIGIOUS_EXACT_RE.match(raw_name):
             continue
+        key = normalize_channel_key(raw_name, alias_lookup)
+        exceptions = exceptions_by_key.get(key)
+        raw_group_patterns = exclude_group_list
+        name_patterns = exclude_kw_list
+        if exceptions:
+            raw_group_patterns = [term for term in exclude_group_list if term not in exceptions]
+            name_patterns = [term for term in exclude_kw_list if term not in exceptions]
         group_lower = to_simplified(ch.group.strip()).lower()
-        if exclude_group_list and _matches_any(group_lower, exclude_group_list):
+        if _matches_any(group_lower, raw_group_patterns):
             continue
         name_lower = to_simplified(raw_name).lower()
-        if exclude_kw_list and _matches_any(name_lower, exclude_kw_list):
+        canonical_name_lower = to_simplified((canonical_names or {}).get(key, raw_name)).lower()
+        if _matches_any(name_lower, name_patterns) or _matches_any(canonical_name_lower, name_patterns):
             continue
-        if group_mapping is not None or channel_group_mapping is not None:
+        if exclude_group_list and (group_mapping is not None or channel_group_mapping is not None):
             resolved_group = normalize_group(
                 ch,
                 group_mapping or {},
                 channel_group_mapping=channel_group_mapping,
+                alias_lookup=alias_lookup,
+                canonical_names=canonical_names,
             )
             if exclude_group_list and _matches_any(resolved_group.lower(), exclude_group_list):
                 continue
@@ -163,9 +189,10 @@ def apply_grouping(
     channel_group_mapping: dict[str, list[str]] | None = None,
     exclude_groups: set[str] | None = None,
     alias_lookup: dict[str, str] | None = None,
+    canonical_names: dict[str, str] | None = None,
 ) -> list[Channel]:
-    """将最终保留的有效频道统一归并到标准分组，并按多数表决确保同频道多条线路落在同一分组。"""
-    exclude_group_list = list(exclude_groups) if exclude_groups else []
+    """按规范化频道名统一线路分组，票数相同时按组名排序。"""
+    exclude_group_list = [to_simplified(g) for g in (exclude_groups or set())]
     result: list[Channel] = []
     votes_by_identity: dict[str, dict[str, int]] = {}
     identities: list[str] = []
@@ -175,10 +202,12 @@ def apply_grouping(
                 ch,
                 group_mapping or {},
                 channel_group_mapping=channel_group_mapping,
+                alias_lookup=alias_lookup,
+                canonical_names=canonical_names,
             )
             if exclude_group_list and _matches_any(ch.group.lower(), exclude_group_list):
                 continue
-        identity = ch.tvg_id or normalize_channel_key(ch.name, alias_lookup=alias_lookup)
+        identity = normalize_channel_key(ch.name, alias_lookup=alias_lookup)
         if identity:
             counts = votes_by_identity.setdefault(identity, {})
             counts[ch.group] = counts.get(ch.group, 0) + 1
@@ -186,7 +215,7 @@ def apply_grouping(
         result.append(ch)
 
     winning_group: dict[str, str] = {
-        ident: max(counts.items(), key=lambda item: item[1])[0]
+        ident: min(counts, key=lambda group: (-counts[group], group))
         for ident, counts in votes_by_identity.items()
     }
     for ch, identity in zip(result, identities):

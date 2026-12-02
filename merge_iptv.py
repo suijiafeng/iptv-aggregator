@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""IPTV 直播源整合工具：拉取 → 分组 → 去重 → 检测质量 → 排序截取最优线路 → 输出。"""
+"""IPTV 直播源整合工具：拉取 → 过滤 → 去重与分组 → 检测和优选 → 输出。"""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from iptv import (
     verify_with_ffprobe,
     write_outputs,
 )
+from iptv.ranker import resolve_conflicting_tvg_ids
 from iptv.source_policy import snapshot_warning, stream_url_allowed
 
 
@@ -84,6 +85,8 @@ def main() -> None:
     if args.max_latency is not None:
         config["max_latency_ms"] = args.max_latency
     exclude_groups = {g.strip().lower() for g in config.get("exclude_groups", [])}
+    group_mapping = config.get("group_mapping", {})
+    channel_group_mapping = config.get("channel_group_mapping", {})
     alias_lookup = build_alias_lookup(config.get("channel_aliases"))
     canonical_names = build_canonical_names(config.get("channel_aliases"))
     max_per_channel = int(config.get("max_sources_per_channel", 10))
@@ -103,8 +106,11 @@ def main() -> None:
         channels,
         exclude_keywords=config.get("exclude_keywords", []),
         exclude_groups=exclude_groups,
-        group_mapping=config.get("group_mapping", {}),
-        channel_group_mapping=config.get("channel_group_mapping", {}),
+        group_mapping=group_mapping,
+        channel_group_mapping=channel_group_mapping,
+        alias_lookup=alias_lookup,
+        canonical_names=canonical_names,
+        filter_exceptions=config.get("channel_filter_exceptions", {}),
     )
 
     # 3. 原始 URL 去重（开启测速时先不限单频道条数，待测速排序后再截取）
@@ -114,6 +120,16 @@ def main() -> None:
         alias_lookup=alias_lookup,
     )
     print(f"[INFO] 过滤与初筛去重后剩余 {len(channels)} 条频道")
+
+    # 先统一同台线路的分组，避免某条线路探测失败后改变所属分组。
+    channels = apply_grouping(
+        channels,
+        group_mapping=group_mapping,
+        channel_group_mapping=channel_group_mapping,
+        exclude_groups=exclude_groups,
+        alias_lookup=alias_lookup,
+        canonical_names=canonical_names,
+    )
 
     # 4. 检测质量 → final_url 二次去重 → 排序并截取最优线路（最快排最前）
     if args.check and channels:
@@ -137,16 +153,7 @@ def main() -> None:
             prefer_ipv4=config.get("prefer_ipv4", True) is not False,
         )
 
-    # 5. 分组归并（对最终有效线路统一归类）
-    channels = apply_grouping(
-        channels,
-        group_mapping=config.get("group_mapping", {}),
-        channel_group_mapping=config.get("channel_group_mapping", {}),
-        exclude_groups=exclude_groups,
-        alias_lookup=alias_lookup,
-    )
-
-    # 6. 输出 M3U 与 TXT
+    # 5. 检查发布条件并输出 M3U 与 TXT
     out_dir = Path(args.output)
     previous_path = out_dir / "playlist.m3u"
     previous = (
@@ -167,6 +174,7 @@ def main() -> None:
         print(f"[WARN] {warning}，{outcome}。")
         return
 
+    resolve_conflicting_tvg_ids(channels, alias_lookup)
     write_outputs(
         channels,
         config.get("epg_urls", []),

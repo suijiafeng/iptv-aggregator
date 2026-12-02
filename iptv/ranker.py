@@ -6,7 +6,7 @@ import ipaddress
 import re
 from urllib.parse import urlsplit
 
-from .dedup import BRACKET_META_RE, normalize_channel_key
+from .dedup import BRACKET_META_RE, CCTV_CHANNEL_KEY_RE, normalize_channel_key
 from .models import QUALITY_SUFFIX_RE, Channel, CheckResult
 
 QUALITY_PRIORITY: dict[str, int] = {
@@ -64,6 +64,32 @@ def _pick_best_tvg_id(key: str, channels: list[Channel]) -> str:
     return key
 
 
+def resolve_conflicting_tvg_ids(channels: list[Channel], aliases: dict[str, str]) -> None:
+    """A shared guide ID can stay with the station whose name matches it."""
+    by_id: dict[str, dict[str, list[Channel]]] = {}
+    for ch in channels:
+        guide_id = ch.tvg_id.strip()
+        if guide_id:
+            key = normalize_channel_key(ch.name, aliases)
+            by_id.setdefault(guide_id, {}).setdefault(key, []).append(ch)
+
+    conflicts = 0
+    for guide_id, stations in by_id.items():
+        if len(stations) < 2:
+            continue
+        conflicts += 1
+        owner = normalize_channel_key(guide_id, aliases)
+        if owner not in stations and IPTV_ORG_ID_RE.fullmatch(guide_id):
+            owner = normalize_channel_key(guide_id.split("@", 1)[0].rsplit(".", 1)[0], aliases)
+        for key, routes in stations.items():
+            if key != owner:
+                for route in routes:
+                    route.tvg_id = ""
+
+    if conflicts:
+        print(f"[WARN] 处理 {conflicts} 个跨频道重复的节目单 ID，已清除无法确认归属的绑定")
+
+
 def _pick_canonical_name(
     key: str,
     channels: list[Channel],
@@ -74,7 +100,7 @@ def _pick_canonical_name(
         return canonical_names[key]
 
     # CCTV / CETV 标准命名（如 cctv1 -> CCTV1, cctv5+ -> CCTV5+, cctv4k -> CCTV4K, cetv3 -> CETV3）
-    if re.fullmatch(r"cctv(?:\d+\+?(?:欧洲|美洲)?|[48]k)", key):
+    if CCTV_CHANNEL_KEY_RE.fullmatch(key):
         return "CCTV" + key[4:].upper()
     if re.fullmatch(r"cetv\d+", key):
         return "CETV" + key[4:]

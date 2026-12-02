@@ -14,7 +14,7 @@ from iptv.checker import (
     check_streams,
     verify_with_ffprobe,
 )
-from iptv.dedup import dedup_by_final_url, dedup_channels, normalize_channel_key
+from iptv.dedup import build_alias_lookup, dedup_by_final_url, dedup_channels, normalize_channel_key
 from iptv.grouper import (
     apply_grouping,
     filter_excluded_channels,
@@ -23,7 +23,7 @@ from iptv.grouper import (
 )
 from iptv.models import Channel, CheckResult
 from iptv.parser import parse_playlist
-from iptv.ranker import rank_and_select
+from iptv.ranker import rank_and_select, resolve_conflicting_tvg_ids
 from iptv.writer import write_outputs
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -261,8 +261,47 @@ class GrouperOptimizationTests(unittest.TestCase):
         grouped = apply_grouping(routes, group_mapping=self.group_mapping)
         self.assertEqual([ch.group for ch in grouped], ["特色频道", "特色频道", "特色频道"])
 
+    def test_grouping_uses_station_identity_independently_of_guide_ids(self):
+        channels = [
+            Channel("本地综合", "https://example.com/1", "港澳台", tvg_id="shared"),
+            Channel("本地综合 HD", "https://example.com/2", "港澳台", tvg_id="other"),
+            Channel("本地综合 4K", "https://example.com/3", "特色频道", tvg_id="shared"),
+            Channel("区域新闻", "https://example.com/4", "特色频道", tvg_id="shared"),
+        ]
+        grouped = apply_grouping(channels, group_mapping=self.group_mapping)
+        self.assertEqual([ch.group for ch in grouped], ["港澳台", "港澳台", "港澳台", "特色频道"])
+
+    def test_cctv_identity_sets_group_and_scopes_blacklist_exceptions(self):
+        channels = [
+            Channel("CCTV1", "https://example.com/1", "China"),
+            Channel("CCTV5 体育", "https://example.com/2", "体育频道"),
+            Channel("CCTV5", "https://example.com/3", "China"),
+            Channel("CCTV5+ Sports", "https://example.com/4", "Sports"),
+            Channel("CCTV5 测试", "https://example.com/5", "体育频道"),
+            Channel("体育联赛", "https://example.com/6", "体育频道"),
+        ]
+        aliases = build_alias_lookup(self.config["channel_aliases"])
+        kept = filter_excluded_channels(
+            channels, self.config["exclude_keywords"], set(self.config["exclude_groups"]),
+            self.group_mapping, self.channel_group_mapping,
+            alias_lookup=aliases, filter_exceptions=self.config["channel_filter_exceptions"],
+        )
+        grouped = apply_grouping(kept, self.group_mapping, self.channel_group_mapping, alias_lookup=aliases)
+        self.assertEqual([ch.name for ch in grouped], ["CCTV1", "CCTV5 体育", "CCTV5", "CCTV5+ Sports"])
+        self.assertEqual({ch.group for ch in grouped}, {"央视频道"})
+
 
 class RankerOptimizationTests(unittest.TestCase):
+    def test_conflicting_guide_ids_are_only_kept_for_a_matching_station(self):
+        channels = [
+            Channel("东南卫视", "https://example.com/1", tvg_id="东南卫视"),
+            Channel("福州生活", "https://example.com/2", tvg_id="东南卫视"),
+            Channel("地方综合", "https://example.com/3", tvg_id="ambiguous.cn"),
+            Channel("电影频道", "https://example.com/4", tvg_id="ambiguous.cn"),
+        ]
+        resolve_conflicting_tvg_ids(channels, {})
+        self.assertEqual([ch.tvg_id for ch in channels], ["东南卫视", "", "", ""])
+
     def test_balanced_latency_and_quality_plus_detected_quality_backfill(self):
         slow_hd = Channel("CCTV1", "https://a.example/1", quality="高清")
         fast_plain = Channel("CCTV1", "https://b.example/1", quality="")

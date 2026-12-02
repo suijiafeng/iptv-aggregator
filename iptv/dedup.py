@@ -11,6 +11,7 @@ from .models import QUALITY_SUFFIX_RE, Channel, CheckResult
 BRACKET_META_RE = re.compile(r"[\(\[（【][^\)\]）】]*[\)\]）】]")
 CCTV_NUM_RE = re.compile(r"^cctv0*(\d+\+?)(?:(欧洲|美洲)|[\u4e00-\u9fff]+)?$")
 CCTV_CN_RE = re.compile(r"^(?:央视|中央(?:电视台)?)0*(\d+\+?)(?:台|套|频道)?(?:(欧洲|美洲)|[\u4e00-\u9fff]+)?$")
+CCTV_CHANNEL_KEY_RE = re.compile(r"cctv(?:\d+\+?(?:欧洲|美洲)?|[48]k)")
 
 # 常见 IPTV 频道名繁体转简体映射表（零外部依赖）
 _TRAD_TO_SIMP = str.maketrans(

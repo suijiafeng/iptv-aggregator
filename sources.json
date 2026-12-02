@@ -154,6 +154,9 @@
     "卫视频道": ["卫视"]
   },
   "channel_aliases": {
+    "CCTV5": ["CCTV5 Sports"],
+    "CCTV5+": ["CCTV5+ Sports"],
+    "CCTV9": ["CCTV9 Documentary"],
     "翡翠台": ["TVB翡翠台", "无线翡翠台", "翡翠台"],
     "明珠台": ["TVB明珠台", "TVBPearl", "翡翠明珠台", "明珠台"],
     "TVBPlus": ["TVBPlus", "TVB Plus", "J2", "TVB J2", "翡翠台2"],
@@ -168,6 +171,12 @@
     "RTHK33": ["港台电视33", "RTHK TV 33", "RTHK33"],
     "RTHK34": ["港台电视34", "RTHK TV 34", "RTHK34"],
     "RTHK35": ["港台电视35", "RTHK TV 35", "RTHK35"]
+  },
+  "channel_filter_exceptions": {
+    "CCTV5": ["体育", "体育频道", "sport", "sports"],
+    "CCTV5+": ["体育", "体育频道", "sport", "sports"],
+    "CCTV9": ["记录", "纪录"],
+    "CCTV16": ["体育", "体育频道", "sport", "sports"]
   },
   "allowed_groups": [
     "china",
