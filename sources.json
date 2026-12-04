@@ -288,6 +288,27 @@
       "default_group": "国外台",
       "filter_language": false,
       "enabled": true
+    },
+    {
+      "name": "best-fan",
+      "url": "https://raw.githubusercontent.com/best-fan/iptv-sources/master/cn_all.m3u8",
+      "default_group": "国内台",
+      "filter_language": false,
+      "enabled": true
+    },
+    {
+      "name": "YueChan GNTV",
+      "url": "https://raw.githubusercontent.com/YueChan/Live/main/GNTV.m3u",
+      "default_group": "港澳台",
+      "filter_language": false,
+      "enabled": true
+    },
+    {
+      "name": "vbskycn IPv4",
+      "url": "https://live.zbds.top/tv/iptv4.m3u",
+      "default_group": "国内频道",
+      "filter_language": false,
+      "enabled": true
     }
   ]
 }
