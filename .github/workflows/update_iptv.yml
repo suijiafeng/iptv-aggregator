@@ -5,6 +5,11 @@ on:
     # 每周三、周五北京时间 18:30 (UTC 10:30) 自动执行
     - cron: "30 10 * * 3,5"
   workflow_dispatch:
+    inputs:
+      accept_reduction:
+        description: "接受频道/分组减少(调整上游后重建基线时勾选,本次运行关闭保留率保护)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -30,7 +35,22 @@ jobs:
           python-version: "3.12"
 
       - name: Fetch, check, and merge IPTV playlists
-        run: python3 merge_iptv.py --check --max-latency 2500
+        env:
+          ACCEPT_REDUCTION: ${{ github.event.inputs.accept_reduction }}
+        run: |
+          CONFIG=sources.json
+          if [ "$ACCEPT_REDUCTION" = "true" ]; then
+            echo "accept_reduction=true: 本次运行关闭频道/分组保留率保护"
+            CONFIG="$RUNNER_TEMP/sources_rebaseline.json"
+            python3 - "$CONFIG" <<'PY'
+          import json, sys
+          cfg = json.load(open("sources.json", encoding="utf-8"))
+          cfg["min_channel_retention_ratio"] = 0
+          cfg["min_group_retention_ratio"] = 0
+          json.dump(cfg, open(sys.argv[1], "w", encoding="utf-8"), ensure_ascii=False)
+          PY
+          fi
+          python3 merge_iptv.py -c "$CONFIG" --check --max-latency 2500
 
       - name: Commit and push updated playlists
         run: |
