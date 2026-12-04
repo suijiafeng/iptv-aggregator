@@ -6,7 +6,14 @@ import ipaddress
 import re
 from urllib.parse import urlsplit
 
-from .dedup import BRACKET_META_RE, CCTV_CHANNEL_KEY_RE, normalize_channel_key
+from .dedup import (
+    BRACKET_META_RE,
+    CCTV_CHANNEL_KEY_RE,
+    IPTV_ORG_ID_RE,
+    _canonicalize_url,
+    normalize_channel_key,
+    qualify_local_channel,
+)
 from .models import QUALITY_SUFFIX_RE, Channel, CheckResult
 
 QUALITY_PRIORITY: dict[str, int] = {
@@ -48,9 +55,6 @@ def _quality_score(quality: str) -> int:
     if not quality:
         return 0
     return QUALITY_PRIORITY.get(quality.strip().upper(), QUALITY_PRIORITY.get(quality.strip(), 0))
-
-
-IPTV_ORG_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+\.[a-z]{2}(?:@.*)?$")
 
 
 def _pick_best_tvg_id(key: str, channels: list[Channel]) -> str:
@@ -200,9 +204,17 @@ def rank_and_select(
     """综合画质、单跳延迟与实测吞吐排序，回填真实探测清晰度，统一元数据并按 Host 多样性截取最优前 N 条。"""
     grouped_by_channel: dict[str, list[tuple[Channel, CheckResult]]] = {}
     order_keys: list[str] = []
+    used_playback_urls: set[str] = set()
     for ch, res in candidates:
+        if not res.ok:
+            continue
+        qualify_local_channel(ch, alias_lookup)
         if res.playback_url:
             ch.url = res.playback_url
+        playback_url = _canonicalize_url(ch.url)
+        if playback_url in used_playback_urls:
+            continue
+        used_playback_urls.add(playback_url)
         if res.detected_quality:
             ch.quality = res.detected_quality
         key = normalize_channel_key(ch.name, alias_lookup=alias_lookup)

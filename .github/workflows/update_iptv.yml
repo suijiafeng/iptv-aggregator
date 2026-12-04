@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       accept_reduction:
-        description: "接受频道/分组减少(调整上游后重建基线时勾选,本次运行关闭保留率保护)"
+        description: "接受频道，分组减少，本次运行会关闭保留率保护"
         type: boolean
         default: false
 

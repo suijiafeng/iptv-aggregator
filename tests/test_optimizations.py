@@ -44,7 +44,7 @@ class DedupOptimizationTests(unittest.TestCase):
         self.assertEqual(normalize_channel_key("CCTV-4K 超高清"), "cctv4k")
 
     def test_url_canonicalization_merges_metadata(self):
-        ch1 = Channel("CCTV1", "HTTP://Example.COM:80/live.m3u8?b=2&a=1#frag")
+        ch1 = Channel("CCTV1", "HTTP://Example.COM:80/live.m3u8?a=1&b=2#frag")
         ch2 = Channel(
             "CCTV1",
             "http://example.com/live.m3u8?a=1&b=2",
@@ -57,6 +57,37 @@ class DedupOptimizationTests(unittest.TestCase):
         self.assertEqual(deduped[0].tvg_id, "CCTV1.cn")
         self.assertEqual(deduped[0].tvg_logo, "https://logo.example/cctv1.png")
         self.assertEqual(deduped[0].quality, "1080P")
+
+    def test_url_dedup_preserves_signed_query_order_and_encoding(self):
+        channels = [Channel("CCTV1", f"https://example.com/live.m3u8?{query}") for query in (
+            "id=1&id=2&token=a%2Fb",
+            "id=2&id=1&token=a%2Fb",
+            "id=1&id=2&token=a%2fb",
+        )]
+        self.assertEqual(dedup_channels(channels), channels)
+
+    def test_local_stations_with_the_same_name_keep_independent_routes(self):
+        channels = [
+            Channel("新闻综合", "https://example.com/anhui", "安徽频道", tvg_id="AnhuiNews.cn"),
+            Channel("新闻综合", "https://example.com/zhejiang", "浙江频道", tvg_id="ZhejiangNews.cn"),
+        ]
+        selected = rank_and_select(
+            [(ch, CheckResult(True, 50, "ok")) for ch in dedup_channels(channels, max_per_channel=1)],
+            max_per_channel=1,
+        )
+        self.assertEqual([(ch.name, ch.tvg_id) for ch in selected], [
+            ("安徽新闻综合", "AnhuiNews.cn"),
+            ("浙江新闻综合", "ZhejiangNews.cn"),
+        ])
+
+    def test_ranking_requires_a_playable_route_before_comparing_quality(self):
+        broken = Channel("CCTV1", "https://example.com/high", quality="4K")
+        playable = Channel("CCTV1", "https://example.com/live", quality="720P")
+        selected = rank_and_select([
+            (broken, CheckResult(False, 20, "seg_http_404")),
+            (playable, CheckResult(True, 100, "ok")),
+        ], max_per_channel=1)
+        self.assertEqual(selected, [playable])
 
     def test_dedup_by_final_url_is_scoped_per_channel(self):
         a1 = Channel("CCTV1", "https://a.example/1")

@@ -24,8 +24,19 @@ from iptv import (
     verify_with_ffprobe,
     write_outputs,
 )
+from iptv.dedup import qualify_local_channel
 from iptv.ranker import resolve_conflicting_tvg_ids
-from iptv.source_policy import snapshot_warning, stream_url_allowed
+from iptv.source_policy import (
+    SUPPLEMENTAL_ATTR,
+    backup_reduction_warning,
+    channel_count,
+    extend_retention_baseline,
+    read_retention_baseline,
+    refresh_retained_channels,
+    snapshot_warning,
+    stream_url_allowed,
+    supplemental_channels,
+)
 
 
 def collect_channels(config: dict[str, object]) -> list[Channel]:
@@ -72,7 +83,9 @@ def main() -> None:
     parser.add_argument("-o", "--output", default="output", help="输出目录")
     parser.add_argument("--check", action="store_true", help="开启流地址连通性检测")
     parser.add_argument("--ffprobe", action="store_true", help="对初筛通过的线路使用 ffprobe 校验真实视频轨与分辨率")
-    parser.add_argument("--no-cache", action="store_true", help="忽略死链缓存，强制全量重测")
+    cache_options = parser.add_mutually_exclusive_group()
+    cache_options.add_argument("--no-cache", action="store_true", help="全量重测，不读写缓存")
+    cache_options.add_argument("--refresh-cache", action="store_true", help="全量重测并更新缓存")
     parser.add_argument(
         "--max-latency",
         type=int,
@@ -134,17 +147,18 @@ def main() -> None:
     # 4. 检测质量 → final_url 二次去重 → 排序并截取最优线路（最快排最前）
     if args.check and channels:
         checked = check_streams(
-            channels, config, alias_lookup=alias_lookup, no_cache=args.no_cache
+            channels, config, alias_lookup=alias_lookup,
+            no_cache=args.no_cache, refresh_cache=args.refresh_cache,
         )
-        checked, dropped_dup = dedup_by_final_url(checked, alias_lookup=alias_lookup)
-        if dropped_dup:
-            print(f"[INFO] 跳转目标地址 (final_url) 二次去重剔除 {dropped_dup} 条重复线路")
         if args.ffprobe or config.get("enable_ffprobe") is True:
             checked = verify_with_ffprobe(
                 checked,
                 workers=int(config.get("ffprobe_workers", 8)),
                 timeout=float(config.get("ffprobe_timeout_seconds", 5)),
             )
+        checked, dropped_dup = dedup_by_final_url(checked, alias_lookup=alias_lookup)
+        if dropped_dup:
+            print(f"[INFO] 跳转目标地址 (final_url) 二次去重剔除 {dropped_dup} 条重复线路")
         channels = rank_and_select(
             checked,
             max_per_channel=max_per_channel,
@@ -154,27 +168,50 @@ def main() -> None:
         )
 
     # 5. 检查发布条件并输出 M3U 与 TXT
+    for ch in channels:
+        ch.extra_attrs.pop(SUPPLEMENTAL_ATTR, None)
     out_dir = Path(args.output)
     previous_path = out_dir / "playlist.m3u"
-    previous = (
-        parse_playlist(previous_path.read_text(encoding="utf-8"), "未分类")
-        if previous_path.is_file() else []
-    )
+    previous_text = previous_path.read_text(encoding="utf-8") if previous_path.is_file() else ""
+    previous = parse_playlist(previous_text, "未分类")
     previous = [ch for ch in previous if stream_url_allowed(ch.url, allow_private=allow_private_streams)]
-    warning = snapshot_warning(
-        channels,
-        previous,
-        min_lines=int(config.get("min_channels_to_write", 50)),
-        min_ratio=float(config.get("min_channel_retention_ratio", 0.60)),
-        min_group_ratio=float(config.get("min_group_retention_ratio", 0.60)),
-        aliases=alias_lookup,
-    )
+    for ch in previous:
+        qualify_local_channel(ch, alias_lookup)
+    baseline = read_retention_baseline(previous_text) or [
+        ch for ch in previous if ch.extra_attrs.get(SUPPLEMENTAL_ATTR) != "1"
+    ]
+    limits = {
+        "min_lines": int(config.get("min_channels_to_write", 50)),
+        "min_ratio": float(config.get("min_channel_retention_ratio", 0.60)),
+        "min_group_ratio": float(config.get("min_group_retention_ratio", 0.60)),
+    }
+    if args.check and (backup_warning := backup_reduction_warning(channels, previous, alias_lookup)):
+        print(f"[WARN] {backup_warning}，本轮测通线路照常参与发布。")
+    warning = snapshot_warning(channels, baseline, aliases=alias_lookup, **limits)
     if warning:
-        outcome = "已保留原有输出文件" if previous_path.is_file() else "未生成低质量订阅"
-        print(f"[WARN] {warning}，{outcome}。")
-        return
+        retained, refreshed = previous, 0
+        additions: list[Channel] = []
+        if args.check and baseline:
+            retained, refreshed = refresh_retained_channels(channels, previous, alias_lookup)
+            additions = supplemental_channels(channels, previous + retained, alias_lookup)
+        merged = retained + additions
+        if (not refreshed and not additions) or snapshot_warning(merged, baseline, aliases=alias_lookup, **limits):
+            outcome = "已保留原有输出文件" if previous_path.is_file() else "未生成低质量订阅"
+            print(f"[WARN] {warning}，{outcome}。")
+            return
 
-    resolve_conflicting_tvg_ids(channels, alias_lookup)
+        resolve_conflicting_tvg_ids(additions, alias_lookup)
+        channels = merged
+        print(
+            f"[WARN] {warning}，已保留原有频道，更新 {refreshed} 个旧频道的线路，"
+            f"补充 {channel_count(additions, alias_lookup)} 个新频道"
+            f"（{len(additions)} 条已检测线路）。"
+        )
+    else:
+        resolve_conflicting_tvg_ids(channels, alias_lookup)
+        reset_baseline = limits["min_ratio"] == limits["min_group_ratio"] == 0
+        baseline = extend_retention_baseline([] if reset_baseline else baseline, channels, alias_lookup)
+
     write_outputs(
         channels,
         config.get("epg_urls", []),
@@ -182,6 +219,7 @@ def main() -> None:
         group_order=config.get("group_order", []),
         alias_lookup=alias_lookup,
         channel_priority=config.get("channel_priority", []),
+        retention_baseline=baseline,
     )
     print(f"[DONE] 已生成:\n  - {out_dir / 'playlist.m3u'}\n  - {out_dir / 'playlist.txt'}")
 

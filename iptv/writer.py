@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from pathlib import Path
 
 from .dedup import normalize_channel_key
 from .models import Channel
+from .source_policy import RETENTION_BASELINE_PREFIX
 
 
 _CCTV_NUMBER = re.compile(r"^cctv([0-9]+)(\+)?(欧洲|美洲)?$")
 _NUMBER_PARTS = re.compile(r"([0-9]+)")
+_RETENTION_COMMENT_WIDTH = 1000
 
 
 def _number_order(digits: str) -> tuple[int, str]:
@@ -67,6 +70,7 @@ def write_outputs(
     group_order: list[str] | None = None,
     alias_lookup: dict[str, str] | None = None,
     channel_priority: list[str] | None = None,
+    retention_baseline: list[Channel] | None = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -100,6 +104,13 @@ def write_outputs(
     # 输出 M3U
     epg_attr = f' x-tvg-url="{",".join(epg_urls)}"' if epg_urls else ""
     m3u_lines = [f"#EXTM3U{epg_attr}"]
+    if retention_baseline:
+        rows = sorted((ch.name, ch.group) for ch in retention_baseline)
+        encoded = json.dumps(rows, separators=(",", ":"))
+        m3u_lines.extend(
+            RETENTION_BASELINE_PREFIX + encoded[start:start + _RETENTION_COMMENT_WIDTH]
+            for start in range(0, len(encoded), _RETENTION_COMMENT_WIDTH)
+        )
     m3u_lines.extend(ch.to_extinf() for ch in ordered_channels)
     (out_dir / "playlist.m3u").write_text("\n".join(m3u_lines) + "\n", encoding="utf-8")
 

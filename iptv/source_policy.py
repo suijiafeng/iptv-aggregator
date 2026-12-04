@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import math
 from collections import defaultdict
+from dataclasses import replace
 from urllib.parse import urlsplit
 
-from .dedup import normalize_channel_key
+from .dedup import _canonicalize_url, normalize_channel_key
 from .models import Channel
+
+
+SUPPLEMENTAL_ATTR = "x-iptv-supplemental"
+RETENTION_BASELINE_PREFIX = "#IPTV-RETENTION-BASELINE:"
 
 
 def stream_url_allowed(url: str, *, allow_private: bool = False) -> bool:
@@ -45,6 +51,145 @@ def stream_url_allowed(url: str, *, allow_private: bool = False) -> bool:
 def channel_count(channels: list[Channel], aliases: dict[str, str]) -> int:
     """Count distinct channel names, not their alternative playback URLs."""
     return len({key for ch in channels if (key := normalize_channel_key(ch.name, aliases))})
+
+
+def read_retention_baseline(playlist: str) -> list[Channel]:
+    """Read the coverage reference embedded in a published playlist."""
+    chunks: list[str] = []
+    for line in playlist.splitlines():
+        if line.startswith("#EXTINF:"):
+            break
+        if line.startswith(RETENTION_BASELINE_PREFIX):
+            chunks.append(line.removeprefix(RETENTION_BASELINE_PREFIX))
+    if not chunks:
+        return []
+    try:
+        rows = json.loads("".join(chunks))
+    except ValueError:
+        return []
+    if not isinstance(rows, list) or not all(
+        isinstance(row, list) and len(row) == 2
+        and all(isinstance(value, str) for value in row)
+        for row in rows
+    ):
+        return []
+    return [Channel(name, "", group) for name, group in rows if name]
+
+
+def extend_retention_baseline(
+    baseline: list[Channel], channels: list[Channel], aliases: dict[str, str]
+) -> list[Channel]:
+    """Keep approved stations and add stations from the new complete publication."""
+    stations: dict[str, Channel] = {}
+    for ch in (*baseline, *channels):
+        key = normalize_channel_key(ch.name, aliases)
+        if key:
+            stations.setdefault(key, ch)
+    return list(stations.values())
+
+
+def backup_reduction_warning(
+    channels: list[Channel], previous: list[Channel], aliases: dict[str, str]
+) -> str | None:
+    """Report stations that still play this run but have fewer alternate routes."""
+    def routes_by_station(entries: list[Channel]) -> dict[str, set[str]]:
+        routes: dict[str, set[str]] = defaultdict(set)
+        for ch in entries:
+            routes[normalize_channel_key(ch.name, aliases)].add(_canonicalize_url(ch.url))
+        return routes
+
+    old = routes_by_station(previous)
+    current = routes_by_station(channels)
+    reductions = [
+        (len(old[key]) - 1, len(routes) - 1)
+        for key, routes in current.items()
+        if len(old.get(key, ())) > len(routes)
+    ]
+    if reductions:
+        before = sum(old_count for old_count, _ in reductions)
+        after = sum(new_count for _, new_count in reductions)
+        return f"{len(reductions)} 个频道的备线从 {before} 条减至 {after} 条"
+    return None
+
+
+def refresh_retained_channels(
+    channels: list[Channel], previous: list[Channel], aliases: dict[str, str]
+) -> tuple[list[Channel], int]:
+    """Use checked routes when available while keeping each station in the previous snapshot."""
+    previous_by_key: dict[str, list[Channel]] = defaultdict(list)
+    url_owners: dict[str, set[str]] = defaultdict(set)
+    for ch in previous:
+        key = normalize_channel_key(ch.name, aliases)
+        previous_by_key[key].append(ch)
+        url_owners[_canonicalize_url(ch.url)].add(key)
+
+    checked_by_key: dict[str, list[Channel]] = defaultdict(list)
+    checked_urls: set[str] = set()
+    for ch in channels:
+        key = normalize_channel_key(ch.name, aliases)
+        if not key or key not in previous_by_key:
+            continue
+        url = _canonicalize_url(ch.url)
+        owners = url_owners.get(url)
+        if url in checked_urls or (owners and key not in owners):
+            continue
+        checked_urls.add(url)
+        checked_by_key[key].append(ch)
+
+    retained: list[Channel] = []
+    refreshed = 0
+    for key, old_routes in previous_by_key.items():
+        checked = checked_by_key.get(key)
+        if not checked:
+            retained.extend(old_routes)
+            continue
+
+        station = next((ch for ch in old_routes if ch.extra_attrs.get(SUPPLEMENTAL_ATTR) != "1"), old_routes[0])
+        routes: list[Channel] = []
+        for ch in checked:
+            attrs = ch.extra_attrs.copy()
+            attrs.pop(SUPPLEMENTAL_ATTR, None)
+            if station.extra_attrs.get(SUPPLEMENTAL_ATTR) == "1":
+                attrs[SUPPLEMENTAL_ATTR] = "1"
+            routes.append(replace(
+                ch,
+                name=station.name,
+                group=station.group,
+                tvg_id=station.tvg_id,
+                tvg_name=station.tvg_name,
+                tvg_logo=station.tvg_logo or ch.tvg_logo,
+                extra_attrs=attrs,
+            ))
+        retained.extend(routes)
+        if routes != old_routes:
+            refreshed += 1
+
+    return retained, refreshed
+
+
+def supplemental_channels(
+    channels: list[Channel], previous: list[Channel], aliases: dict[str, str]
+) -> list[Channel]:
+    """Select checked routes for new stations without changing retained stations."""
+    previous_keys = {normalize_channel_key(ch.name, aliases) for ch in previous}
+    used_urls = {_canonicalize_url(ch.url) for ch in previous}
+    previous_ids = {ch.tvg_id.strip() for ch in previous if ch.tvg_id.strip()}
+    additions = []
+
+    for ch in channels:
+        key = normalize_channel_key(ch.name, aliases)
+        url = _canonicalize_url(ch.url)
+        if not key or key in previous_keys or url in used_urls:
+            continue
+
+        used_urls.add(url)
+        additions.append(replace(
+            ch,
+            tvg_id="" if ch.tvg_id.strip() in previous_ids else ch.tvg_id,
+            extra_attrs={**ch.extra_attrs, SUPPLEMENTAL_ATTR: "1"},
+        ))
+
+    return additions
 
 
 def _channel_keys_by_group(

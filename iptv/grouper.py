@@ -4,23 +4,17 @@ from __future__ import annotations
 
 import re
 
-from .dedup import CCTV_CHANNEL_KEY_RE, normalize_channel_key, to_simplified
+from .dedup import (
+    CCTV_CHANNEL_KEY_RE,
+    PROVINCE_KEYWORDS,
+    normalize_channel_key,
+    qualify_local_channel,
+    to_simplified,
+)
 from .models import Channel
 
 DATE_PLACEHOLDER_RE = re.compile(r"^\d{4}[-/年]\d{1,2}[-/月]\d{1,2}(?:[\sT]\d{1,2}:\d{2}(?::\d{2})?)?$")
 RELIGIOUS_EXACT_RE = re.compile(r"^good(?:\s*\d+)?$", re.I)
-
-PROVINCE_KEYWORDS: tuple[str, ...] = (
-    "北京", "天津", "上海", "重庆", "河北", "山西", "辽宁", "吉林", "黑龙江", "哈尔滨",
-    "江苏", "南京", "苏州", "无锡", "常州", "浙江", "杭州", "宁波", "温州", "绍兴", "嘉兴",
-    "安徽", "合肥", "福建", "福州", "厦门", "泉州", "江西", "南昌", "山东", "济南", "青岛",
-    "河南", "郑州", "湖北", "武汉", "湖南", "长沙",
-    "广东", "广州", "深圳", "佛山", "东莞", "珠海", "汕头", "汕尾", "惠州", "中山", "湛江", "茂名",
-    "海南", "海口", "三亚", "四川", "成都", "贵州", "贵阳", "云南", "昆明",
-    "陕西", "西安", "甘肃", "兰州", "青海", "西宁", "内蒙古", "内蒙", "呼和浩特",
-    "广西", "南宁", "桂林", "柳州", "西藏", "拉萨", "宁夏", "银川", "新疆", "乌鲁木齐", "兵团",
-)
-
 
 def clean_group_name(group: str) -> str:
     """清理分组名中的 emoji 和多余装饰符号。"""
@@ -197,6 +191,7 @@ def apply_grouping(
     votes_by_identity: dict[str, dict[str, int]] = {}
     identities: list[str] = []
     for ch in channels:
+        qualify_local_channel(ch, alias_lookup)
         if group_mapping is not None or channel_group_mapping is not None:
             ch.group = normalize_group(
                 ch,

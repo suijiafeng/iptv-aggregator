@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from .models import QUALITY_SUFFIX_RE, Channel, CheckResult
 
@@ -12,6 +12,20 @@ BRACKET_META_RE = re.compile(r"[\(\[（【][^\)\]）】]*[\)\]）】]")
 CCTV_NUM_RE = re.compile(r"^cctv0*(\d+\+?)(?:(欧洲|美洲)|[\u4e00-\u9fff]+)?$")
 CCTV_CN_RE = re.compile(r"^(?:央视|中央(?:电视台)?)0*(\d+\+?)(?:台|套|频道)?(?:(欧洲|美洲)|[\u4e00-\u9fff]+)?$")
 CCTV_CHANNEL_KEY_RE = re.compile(r"cctv(?:\d+\+?(?:欧洲|美洲)?|[48]k)")
+IPTV_ORG_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+\.[a-z]{2}(?:@.*)?$")
+GENERIC_LOCAL_NAME_RE = re.compile(r"(?:新闻综合|综合新闻|新闻|综合|公共|影视|文艺|经济生活|少儿|都市)(?:电视台|频道|台)?")
+
+PROVINCE_KEYWORDS: tuple[str, ...] = (
+    "北京", "天津", "上海", "重庆", "河北", "山西", "辽宁", "吉林", "黑龙江", "哈尔滨",
+    "江苏", "南京", "苏州", "无锡", "常州", "浙江", "杭州", "宁波", "温州", "绍兴", "嘉兴",
+    "安徽", "合肥", "福建", "福州", "厦门", "泉州", "江西", "南昌", "山东", "济南", "青岛",
+    "河南", "郑州", "湖北", "武汉", "湖南", "长沙",
+    "广东", "广州", "深圳", "佛山", "东莞", "珠海", "汕头", "汕尾", "惠州", "中山", "湛江", "茂名",
+    "海南", "海口", "三亚", "四川", "成都", "贵州", "贵阳", "云南", "昆明",
+    "陕西", "西安", "甘肃", "兰州", "青海", "西宁", "内蒙古", "内蒙", "呼和浩特",
+    "广西", "南宁", "桂林", "柳州", "西藏", "拉萨", "宁夏", "银川", "新疆", "乌鲁木齐", "兵团",
+)
+LOCAL_PLACE_RE = re.compile("|".join(sorted((*PROVINCE_KEYWORDS, "香港", "澳门", "台湾"), key=len, reverse=True)))
 
 # 常见 IPTV 频道名繁体转简体映射表（零外部依赖）
 _TRAD_TO_SIMP = str.maketrans(
@@ -26,7 +40,7 @@ def to_simplified(text: str) -> str:
 
 
 def _canonicalize_url(url: str) -> str:
-    """规范化 URL 用于去重：统一 scheme/host 大小写、去掉默认端口与 fragment、排序 query 参数。"""
+    """Normalize the origin while keeping query ordering and encoding intact."""
     raw = url.strip()
     try:
         parsed = urlsplit(raw)
@@ -44,8 +58,7 @@ def _canonicalize_url(url: str) -> str:
         host = f"[{host}]"
     default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
     netloc = host if (port is None or default_port) else f"{host}:{port}"
-    query = urlencode(sorted(parse_qsl(parsed.query, keep_blank_values=True))) if parsed.query else ""
-    return urlunsplit((scheme, netloc, parsed.path, query, ""))
+    return urlunsplit((scheme, netloc, parsed.path, parsed.query, ""))
 
 
 def _merge_channel_metadata(target: Channel, source: Channel) -> None:
@@ -123,6 +136,27 @@ def normalize_channel_key(
     return key
 
 
+def qualify_local_channel(ch: Channel, alias_lookup: dict[str, str] | None = None) -> None:
+    """Keep generic names from conflating stations with different regional evidence."""
+    name = _basic_channel_key(ch.name)
+    if not GENERIC_LOCAL_NAME_RE.fullmatch(name) or (alias_lookup and name in alias_lookup):
+        return
+
+    guide_id = ch.tvg_id.strip()
+    for value in (ch.name, ch.tvg_name, guide_id, ch.group):
+        locations = LOCAL_PLACE_RE.findall(to_simplified(value))
+        if locations:
+            ch.name = locations[-1] + name
+            break
+    else:
+        if not IPTV_ORG_ID_RE.fullmatch(guide_id):
+            return
+        ch.name = f"{name} · {guide_id.split('@', 1)[0]}"
+
+    if not ch.tvg_name or _basic_channel_key(ch.tvg_name) == name:
+        ch.tvg_name = ch.name
+
+
 def dedup_channels(
     channels: list[Channel],
     max_per_channel: int = 0,
@@ -134,12 +168,14 @@ def dedup_channels(
     result: list[Channel] = []
 
     for ch in channels:
+        qualify_local_channel(ch, alias_lookup)
         norm_url = _canonicalize_url(ch.url)
+        key = normalize_channel_key(ch.name, alias_lookup=alias_lookup)
         existing = seen_urls.get(norm_url)
         if existing is not None:
-            _merge_channel_metadata(existing, ch)
+            if normalize_channel_key(existing.name, alias_lookup) == key:
+                _merge_channel_metadata(existing, ch)
             continue
-        key = normalize_channel_key(ch.name, alias_lookup=alias_lookup)
         count = channel_counts.get(key, 0)
         if max_per_channel > 0 and count >= max_per_channel:
             continue
@@ -160,6 +196,7 @@ def dedup_by_final_url(
     dropped = 0
 
     for ch, res in ordered:
+        qualify_local_channel(ch, alias_lookup)
         if res.final_url:
             ch_key = normalize_channel_key(ch.name, alias_lookup=alias_lookup)
             dedup_key = (ch_key, _canonicalize_url(res.final_url))

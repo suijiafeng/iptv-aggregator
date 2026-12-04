@@ -14,11 +14,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .dedup import normalize_channel_key
 from .models import USER_AGENT, Channel, CheckResult
+from .source_policy import stream_url_allowed
 
 AUDIO_EXT_RE = re.compile(r"\.(mp3|aac|ogg|flac|m4a|wav|opus|pls|wma)$", re.I)
 STATIC_VOD_EXT_RE = re.compile(r"\.(mp4|mkv|avi|mov|wmv|webm)$", re.I)
@@ -39,6 +40,7 @@ NON_MEDIA_CONTENT_TYPES = (
     "image/",
 )
 MAX_HLS_VARIANTS = 3
+MAX_HLS_SEGMENT_ATTEMPTS = 2
 MAX_HLS_REQUESTS = 12
 MAX_HLS_DEPTH = 2
 HLS_PLAYLIST_BYTES = 65536
@@ -47,19 +49,19 @@ MEDIA_PROBE_RANGE = f"bytes=0-{MEDIA_PROBE_BYTES - 1}"
 
 
 def _open_with_range_fallback(
-    url: str, timeout: float, *, use_range: bool
+    url: str, timeout: float, *, use_range: bool, probe_range: str | None = None,
 ) -> tuple[object, float]:
-    """发起 HTTP GET；若带 Range 触发 416，则自动去掉 Range 重试一次，返回 (resp, ttfb_ms)。"""
+    """发起 HTTP GET，默认采样 Range 触发 416 时去掉 Range 重试一次。"""
     headers = {"User-Agent": USER_AGENT}
     if use_range:
-        headers["Range"] = MEDIA_PROBE_RANGE
+        headers["Range"] = probe_range or MEDIA_PROBE_RANGE
     req = urllib.request.Request(url, method="GET", headers=headers)
     start = time.monotonic()
     try:
         resp = urllib.request.urlopen(req, timeout=timeout)
         return resp, (time.monotonic() - start) * 1000.0
     except urllib.error.HTTPError as err:
-        if use_range and err.code == 416:
+        if use_range and probe_range is None and err.code == 416:
             err.close()
             retry_req = urllib.request.Request(url, method="GET", headers={"User-Agent": USER_AGENT})
             start = time.monotonic()
@@ -241,6 +243,73 @@ def _hls_attributes(line: str) -> dict[str, str]:
     }
 
 
+@dataclass(frozen=True)
+class _HLSResource:
+    path: str
+    byte_range: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class _HLSSegment:
+    media: _HLSResource
+    dependencies: tuple[tuple[str, _HLSResource], ...]
+
+
+def _hls_resource(path: str, range_value: str | None, previous: _HLSResource | None) -> _HLSResource:
+    if range_value is None:
+        return _HLSResource(path)
+    length, separator, offset = range_value.partition("@")
+    if len(length) > 20 or not length.isascii() or not length.isdecimal() or int(length) == 0:
+        return _HLSResource("")
+    if separator and len(offset) <= 20 and offset.isascii() and offset.isdecimal():
+        start = int(offset)
+    elif not separator and previous and previous.path == path and previous.byte_range:
+        start, prior_length = previous.byte_range
+        start += prior_length
+    else:
+        return _HLSResource("")
+    return _HLSResource(path, (start, int(length)))
+
+
+def _hls_media_segments(lines: list[str]) -> list[_HLSSegment]:
+    segments: list[_HLSSegment] = []
+    keys: dict[str, str] = {}
+    init: _HLSResource | None = None
+    init_key: _HLSResource | None = None
+    pending_range: str | None = None
+
+    for line in lines:
+        tag, _, value = line.partition(":")
+        tag = tag.upper()
+        if tag == "#EXT-X-KEY":
+            attrs = _hls_attributes(line)
+            if attrs.get("METHOD", "").upper() == "NONE":
+                keys.clear()
+            else:
+                keys[attrs.get("KEYFORMAT", "identity")] = attrs.get("URI", "")
+        elif tag == "#EXT-X-MAP":
+            attrs = _hls_attributes(line)
+            init = _hls_resource(attrs.get("URI", ""), attrs.get("BYTERANGE"), init)
+            init_key = _HLSResource(keys.get("identity", "")) if keys else None
+        elif tag == "#EXT-X-BYTERANGE":
+            pending_range = value.strip()
+        elif line and not line.startswith("#"):
+            previous = segments[-1].media if segments else None
+            media = _hls_resource(line, pending_range, previous)
+            pending_range = None
+            dependencies = []
+            media_key = _HLSResource(keys.get("identity", "")) if keys else None
+            if media_key is not None:
+                dependencies.append(("KEY", media_key))
+            if init_key is not None and init_key != media_key:
+                dependencies.append(("KEY", init_key))
+            if init is not None:
+                dependencies.append(("INIT", init))
+            segments.append(_HLSSegment(media, tuple(dependencies)))
+
+    return segments
+
+
 def _can_pin_hls_url(source_url: str, target_url: str) -> bool:
     """Only publish a child on the same origin, without a query or credentials."""
     source, target = map(urllib.parse.urlsplit, (source_url, target_url))
@@ -355,12 +424,38 @@ def _probe_hls_segment(
         return _probe_hls_master(
             lines, base_url, timeout, max_latency_ms, depth, remaining, can_pin=can_pin,
         )
-    segment = next((line for line in lines if line and not line.startswith("#")), "")
-    if not segment:
+    segments = _hls_media_segments(lines)
+    if not segments:
         return CheckResult(False, float("inf"), "m3u8_no_segment", final_url=base_url)
-    return _probe_hls_uri(
-        segment, False, base_url, timeout, max_latency_ms, depth, remaining, media_type=media_type,
-    )
+
+    checked_resources: dict[tuple[str, _HLSResource], CheckResult] = {}
+    failure = CheckResult(False, float("inf"), "hls_request_limit", final_url=base_url)
+    for segment in reversed(segments[-MAX_HLS_SEGMENT_ATTEMPTS:]):
+        latency_ms = 0.0
+        hops = 0
+        for kind, resource in segment.dependencies:
+            key = (kind, resource)
+            if key not in checked_resources:
+                checked_resources[key] = _probe_hls_uri(
+                    resource.path, False, base_url, timeout, max_latency_ms, depth, remaining,
+                    media_type=kind, byte_range=resource.byte_range,
+                )
+            result = checked_resources[key]
+            if not result.ok:
+                failure = replace(result, status=f"hls_{kind.lower()}_{result.status}")
+                break
+            latency_ms += result.latency_ms
+            hops += result.hops
+        else:
+            result = _probe_hls_uri(
+                segment.media.path, False, base_url, timeout, max_latency_ms, depth, remaining,
+                media_type=media_type, byte_range=segment.media.byte_range,
+            )
+            if result.ok:
+                return replace(result, latency_ms=result.latency_ms + latency_ms, hops=result.hops + hops)
+            failure = result
+
+    return failure
 
 
 def _probe_hls_uri(
@@ -373,17 +468,24 @@ def _probe_hls_uri(
     remaining: list[int],
     *,
     media_type: str = "VIDEO",
+    byte_range: tuple[int, int] | None = None,
 ) -> CheckResult:
     if remaining[0] == 0:
         return CheckResult(False, float("inf"), "hls_request_limit", final_url=base_url)
+    if not path:
+        return CheckResult(False, 0.0, "invalid_hls_uri", final_url=base_url)
     try:
         next_uri = urllib.parse.urljoin(base_url, path)
     except ValueError:
         return CheckResult(False, 0.0, "invalid_hls_uri", final_url=base_url)
     if not next_uri.startswith(("http://", "https://")):
         return CheckResult(False, 0.0, "unsupported_hls_uri", final_url=base_url)
+    if not stream_url_allowed(next_uri, allow_private=True):
+        return CheckResult(False, 0.0, "invalid_hls_uri", final_url=base_url)
 
-    looks_like_playlist = expect_playlist or ".m3u8" in next_uri.lower().split("?", 1)[0]
+    looks_like_playlist = media_type not in {"KEY", "INIT"} and (
+        expect_playlist or ".m3u8" in next_uri.lower().split("?", 1)[0]
+    )
     if looks_like_playlist:
         if depth >= MAX_HLS_DEPTH:
             return CheckResult(False, float("inf"), "hls_depth_limit", final_url=base_url)
@@ -428,27 +530,48 @@ def _probe_hls_uri(
 
     remaining[0] -= 1
     try:
-        resp, ttfb_ms = _open_with_range_fallback(next_uri, timeout, use_range=True)
+        sample_bytes = 17 if media_type == "KEY" else MEDIA_PROBE_BYTES
+        probe_range = None
+        if byte_range is not None:
+            start, length = byte_range
+            sample_bytes = min(sample_bytes, length)
+            probe_range = f"bytes={start}-{start + sample_bytes - 1}"
+
+        resp, ttfb_ms = _open_with_range_fallback(next_uri, timeout, use_range=True, probe_range=probe_range)
         with resp:
             if not (200 <= resp.status < 400):
                 return CheckResult(False, float("inf"), f"seg_http_{resp.status}")
+            if byte_range is not None:
+                range_start = byte_range[0]
+                content_range = resp.headers.get("Content-Range", "")
+                valid_range = (
+                    content_range.startswith(f"bytes {range_start}-") if resp.status == 206 else range_start == 0
+                )
+                if not valid_range:
+                    return CheckResult(False, float("inf"), "seg_range_mismatch", final_url=base_url)
             if media_type == "VIDEO" and _is_audio_only_response(resp):
                 return CheckResult(False, float("inf"), "audio_only", final_url=base_url)
             non_media = _is_non_media_response(resp)
-            if non_media and media_type != "SUBTITLES":
+            if non_media and media_type not in {"KEY", "SUBTITLES"}:
                 return CheckResult(False, float("inf"), "seg_non_media", final_url=base_url)
             total_bytes = _get_response_total_bytes(resp)
-            if media_type == "VIDEO" and total_bytes is not None and total_bytes < 16 * 1024:
+            if media_type == "KEY" and total_bytes is not None and total_bytes != 16:
+                return CheckResult(False, float("inf"), "invalid_key_length", final_url=base_url)
+            if media_type == "VIDEO" and byte_range is None and total_bytes is not None and total_bytes < 16 * 1024:
                 return CheckResult(False, float("inf"), "seg_tiny_file")
             read_start = time.monotonic()
-            seg_chunk = resp.read(MEDIA_PROBE_BYTES)
+            seg_chunk = resp.read(sample_bytes)
             read_seconds = time.monotonic() - read_start
             seg_ms = ttfb_ms + read_seconds * 1000.0
             if not seg_chunk:
                 return CheckResult(False, seg_ms, "seg_empty")
+            if byte_range is not None and len(seg_chunk) < sample_bytes:
+                return CheckResult(False, seg_ms, "seg_range_mismatch", final_url=base_url)
+            if media_type == "KEY" and len(seg_chunk) != 16:
+                return CheckResult(False, seg_ms, "invalid_key_length", final_url=base_url)
             if _is_html_error(seg_chunk):
                 return CheckResult(False, seg_ms, "seg_html_error")
-            if non_media and not seg_chunk.removeprefix(b"\xef\xbb\xbf").startswith(b"WEBVTT"):
+            if media_type == "SUBTITLES" and non_media and not seg_chunk.removeprefix(b"\xef\xbb\xbf").startswith(b"WEBVTT"):
                 return CheckResult(False, seg_ms, "seg_non_media")
             if seg_ms > max_latency_ms:
                 return CheckResult(False, seg_ms, "seg_slow")
@@ -607,6 +730,8 @@ def check_streams(
     config: dict[str, object],
     alias_lookup: dict[str, str],
     no_cache: bool = False,
+    *,
+    refresh_cache: bool = False,
 ) -> list[tuple[Channel, CheckResult]]:
     """并发检测流质量，过滤死链与公共占位片，并更新死链缓存。"""
     timeout = float(config.get("check_timeout_seconds", 3))
@@ -628,7 +753,7 @@ def check_streams(
         entry = cache.get(ch.url)
         status = str(entry.get("status", "")) if entry else ""
         is_hard_dead = status in DEAD_CACHE_STATUSES
-        if entry and is_hard_dead and now - float(entry.get("checked_at", 0)) < dead_ttl:
+        if entry and not refresh_cache and is_hard_dead and now - float(entry.get("checked_at", 0)) < dead_ttl:
             skipped_dead += 1
             continue
         to_check.append(ch)
