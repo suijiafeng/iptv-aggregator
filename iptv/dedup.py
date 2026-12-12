@@ -158,26 +158,46 @@ def qualify_local_channel(ch: Channel, alias_lookup: dict[str, str] | None = Non
         ch.tvg_name = ch.name
 
 
+def _source_key(url: str) -> tuple[str, str, int | None, str]:
+    """首次去重只比较协议、主机、端口和原始路径，不改写播放地址。"""
+    try:
+        parsed = urlsplit(url.strip())
+        if parsed.scheme and parsed.hostname:
+            scheme = parsed.scheme.lower()
+            port = parsed.port
+            if port is None:
+                port = {"http": 80, "https": 443}.get(scheme)
+            return scheme, parsed.hostname.lower(), port, parsed.path
+    except ValueError:
+        pass
+    return "", "", None, url
+
+
+def source_group(ch: Channel, aliases: dict[str, str] | None) -> tuple[str, tuple[str, str, int | None, str]]:
+    return normalize_channel_key(ch.name, aliases), _source_key(ch.url)
+
+
 def dedup_channels(
     channels: list[Channel],
     max_per_channel: int = 0,
     alias_lookup: dict[str, str] | None = None,
     *,
     report: FilterReport | None = None,
+    keep_variants: bool = False,
 ) -> list[Channel]:
-    """按规范化 URL 去重并合并元数据；当 max_per_channel > 0 时按规范化频道名限制单频道条数。"""
-    seen_urls: dict[str, Channel] = {}
+    """按频道和入口地址去重。测速前保留查询参数不同的候选线路。"""
+    seen_urls = {}
     channel_counts: dict[str, int] = {}
     result: list[Channel] = []
 
     for ch in channels:
         qualify_local_channel(ch, alias_lookup)
-        norm_url = _canonicalize_url(ch.url)
-        key = normalize_channel_key(ch.name, alias_lookup=alias_lookup)
+        key, origin = source_group(ch, alias_lookup)
+        variant = _canonicalize_url(ch.url) if keep_variants else ""
+        norm_url = (key, origin, variant)
         existing = seen_urls.get(norm_url)
         if existing is not None:
-            if normalize_channel_key(existing.name, alias_lookup) == key:
-                _merge_channel_metadata(existing, ch)
+            _merge_channel_metadata(existing, ch)
             if report:
                 report.record(ch, "去重", "原始地址重复")
             continue

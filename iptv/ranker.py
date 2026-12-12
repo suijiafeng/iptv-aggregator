@@ -209,14 +209,15 @@ def rank_and_select(
     """综合画质、单跳延迟与实测吞吐排序，回填真实探测清晰度，统一元数据并按 Host 多样性截取最优前 N 条。"""
     grouped_by_channel: dict[str, list[tuple[Channel, CheckResult]]] = {}
     order_keys: list[str] = []
-    used_playback_urls: set[str] = set()
+    used_playback_urls: set[tuple[str, str]] = set()
     for ch, res in candidates:
         if not res.ok:
             continue
         qualify_local_channel(ch, alias_lookup)
         if res.playback_url:
             ch.url = res.playback_url
-        playback_url = _canonicalize_url(ch.url)
+        key = normalize_channel_key(ch.name, alias_lookup=alias_lookup)
+        playback_url = (key, _canonicalize_url(ch.url))
         if playback_url in used_playback_urls:
             if report:
                 report.record(ch, "去重", "播放地址重复")
@@ -224,7 +225,6 @@ def rank_and_select(
         used_playback_urls.add(playback_url)
         if res.detected_quality:
             ch.quality = res.detected_quality
-        key = normalize_channel_key(ch.name, alias_lookup=alias_lookup)
         if key not in grouped_by_channel:
             grouped_by_channel[key] = []
             order_keys.append(key)

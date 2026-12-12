@@ -11,12 +11,12 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
 from .audit import FilterReport
-from .collisions import _is_redirect_slug_mismatch, filter_placeholder_collisions
+from .candidates import candidate_groups, select_candidates
+from .collisions import filter_placeholder_collisions
 from .hls import HLS_PLAYLIST_BYTES, _can_pin_hls_url, _probe_hls_segment
 from .media_http import (
     MEDIA_PROBE_BYTES, _calc_speed_kbps, _get_response_total_bytes,
@@ -25,12 +25,7 @@ from .media_http import (
     _quality_from_height, _quality_from_stream_inf,
 )
 from .models import Channel, CheckResult
-from .source_policy import is_excluded_host, normalize_excluded_hosts
-
-# Only cache a missing root resource for the full TTL. A child playlist or
-# segment may be temporary, and 403/429 can be specific to the probe network.
-DEAD_CACHE_STATUSES = {"http_404", "http_410"}
-
+from .source_policy import normalize_excluded_hosts
 
 def probe_stream_with_ffprobe(url: str, timeout: float = 5.0) -> tuple[bool, str]:
     """用 ffprobe 校验流是否包含真实视频轨并提取真实清晰度标签。返回 (has_video, quality)。"""
@@ -221,6 +216,7 @@ def check_streams(
     no_cache: bool = False,
     *,
     refresh_cache: bool = False,
+    ffprobe: bool = False,
     report: FilterReport | None = None,
 ) -> list[tuple[Channel, CheckResult]]:
     """并发检测流质量，过滤死链与公共占位片，并更新死链缓存。"""
@@ -235,24 +231,13 @@ def check_streams(
     cache_path = Path(str(config.get("cache_file", "output/stream_cache.json")))
 
     cache: dict[str, dict[str, object]] = {} if no_cache else load_stream_cache(cache_path)
-    now = time.time()
     dead_ttl = dead_cache_hours * 3600.0
-
-    to_check: list[Channel] = []
-    skipped_dead = 0
-    for ch in channels:
-        entry = cache.get(ch.url)
-        status = str(entry.get("status", "")) if entry else ""
-        is_hard_dead = status in DEAD_CACHE_STATUSES
-        if entry and not refresh_cache and is_hard_dead and now - float(entry.get("checked_at", 0)) < dead_ttl:
-            if report:
-                report.record(ch, "死链缓存", status)
-            skipped_dead += 1
-            continue
-        to_check.append(ch)
+    groups = candidate_groups(channels, alias_lookup, cache, dead_ttl, refresh_cache, report)
+    total_to_check = sum(map(len, groups))
+    skipped_dead = len(channels) - total_to_check
 
     print(
-        f"[INFO] 开始测速过滤 (待测={len(to_check)}, 死链缓存跳过={skipped_dead}, "
+        f"[INFO] 开始测速过滤 (候选组={len(groups)}, 候选线路={total_to_check}, 死链缓存跳过={skipped_dead}, "
         f"并发={workers}, 单域名上限={max_per_host}, 超时={timeout}s, 耗时上限={max_latency_ms}ms)...",
         flush=True,
     )
@@ -261,7 +246,6 @@ def check_streams(
     host_consecutive_errors: dict[str, int] = {}
     host_has_success: set[str] = set()
     done_count = 0
-    total_to_check = len(to_check)
 
     def _probe_with_host_limit(ch: Channel) -> CheckResult:
         nonlocal done_count
@@ -305,71 +289,20 @@ def check_streams(
                     host_consecutive_errors[host] = host_consecutive_errors.get(host, 0) + 1
             done_count += 1
             if total_to_check >= 500 and done_count % 500 == 0:
-                print(f"[INFO] 测速进度: {done_count}/{total_to_check}", flush=True)
+                print(f"[INFO] 已尝试 {done_count} 条，候选共 {total_to_check} 条", flush=True)
         return res
 
+    def verify(batch: list[tuple[Channel, CheckResult]]) -> list[tuple[Channel, CheckResult]]:
+        return verify_with_ffprobe(
+            batch, workers=int(config.get("ffprobe_workers", 8)),
+            timeout=float(config.get("ffprobe_timeout_seconds", 5)),
+        )
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(_probe_with_host_limit, to_check))
-
-    checked_at = time.time()
-    passed_raw: list[tuple[Channel, CheckResult]] = []
-    status_counts: Counter[str] = Counter()
-    for ch, res in zip(to_check, results):
-        if res.ok and exclude_hosts and (
-            is_excluded_host(ch.url, exclude_hosts)
-            or (res.final_url and is_excluded_host(res.final_url, exclude_hosts))
-            or (res.playback_url and is_excluded_host(res.playback_url, exclude_hosts))
-        ):
-            status_counts["excluded_host"] += 1
-            if report:
-                report.record(ch, "测速", "excluded_host")
-            cache.pop(ch.url, None)
-            continue
-        if res.ok and res.final_url and _is_redirect_slug_mismatch(ch.url, res.final_url):
-            status_counts["redirect_ad_hijack"] += 1
-            if report:
-                report.record(ch, "测速", "redirect_ad_hijack")
-            cache.pop(ch.url, None)
-            continue
-        if report and not res.ok:
-            report.record(ch, "测速", res.status)
-        status_counts[res.status] += 1
-        prev_entry = cache.get(ch.url)
-        if res.ok:
-            prev_streak = (
-                int(prev_entry.get("streak", 0))
-                if isinstance(prev_entry, dict) and prev_entry.get("status") == "ok"
-                else 0
-            )
-            res.stability_streak = prev_streak + 1
-            cache[ch.url] = {
-                "status": "ok",
-                "streak": res.stability_streak,
-                "checked_at": checked_at,
-            }
-            passed_raw.append((ch, res))
-        elif res.status in DEAD_CACHE_STATUSES:
-            cache[ch.url] = {"status": res.status, "checked_at": checked_at}
-        else:
-            cache.pop(ch.url, None)
-
-    failed_summary = ", ".join(
-        f"{st}={cnt}" for st, cnt in status_counts.most_common(6) if st != "ok"
-    )
-    print(
-        f"[INFO] 测速完成: 可用 {len(passed_raw)}/{len(to_check)}"
-        + (f" (主要淘汰原因: {failed_summary})" if failed_summary else "")
-    )
-
-    kept, dropped = filter_placeholder_collisions(
-        passed_raw, threshold=collision_threshold, alias_lookup=alias_lookup
-    )
-    if report:
-        for ch in dropped:
-            report.record(ch, "测速", "占位内容碰撞")
-    if dropped:
-        print(
-            f"[INFO] 同片指纹碰撞检测剔除 {len(dropped)} 条疑似公共停播/占位短视频线路"
+        kept = select_candidates(
+            groups, lambda batch: pool.map(_probe_with_host_limit, batch),
+            verify if ffprobe else None, aliases=alias_lookup, cache=cache,
+            excluded=exclude_hosts, threshold=collision_threshold, report=report,
         )
 
     if not no_cache:

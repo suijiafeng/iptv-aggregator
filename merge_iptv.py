@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 
 from iptv import (
     Channel, apply_grouping, check_streams, dedup_by_final_url, dedup_channels,
-    fetch_text, parse_playlist, rank_and_select, verify_with_ffprobe,
+    fetch_text, parse_playlist, rank_and_select,
 )
 from iptv.audit import FilterReport
 from iptv.filters import FilterPolicy
@@ -56,8 +56,8 @@ def main() -> None:
     parser.add_argument("--filter-report", action="store_true", help="输出过滤明细 filter_report.jsonl")
     parser.add_argument("--ffprobe", action="store_true", help="对初筛通过的线路使用 ffprobe 校验真实视频轨与分辨率")
     cache_options = parser.add_mutually_exclusive_group()
-    cache_options.add_argument("--no-cache", action="store_true", help="全量重测，不读写缓存")
-    cache_options.add_argument("--refresh-cache", action="store_true", help="全量重测并更新缓存")
+    cache_options.add_argument("--no-cache", action="store_true", help="不读写缓存，按采集顺序尝试候选")
+    cache_options.add_argument("--refresh-cache", action="store_true", help="允许重测缓存死链并更新缓存")
     parser.add_argument(
         "--max-latency",
         type=int,
@@ -81,6 +81,7 @@ def main() -> None:
     channels = dedup_channels(
         channels,
         max_per_channel=0 if check else max_per_channel,
+        keep_variants=check,
         alias_lookup=alias_lookup, report=report,
     )
     print(f"[INFO] 过滤与初筛去重后剩余 {len(channels)} 条频道")
@@ -102,13 +103,8 @@ def main() -> None:
         checked = check_streams(
             channels, config, alias_lookup=alias_lookup,
             report=report, no_cache=args.no_cache, refresh_cache=args.refresh_cache,
+            ffprobe=args.ffprobe or config.get("enable_ffprobe") is True,
         )
-        if args.ffprobe or config.get("enable_ffprobe") is True:
-            checked = verify_with_ffprobe(
-                checked, report=report,
-                workers=int(config.get("ffprobe_workers", 8)),
-                timeout=float(config.get("ffprobe_timeout_seconds", 5)),
-            )
         checked, dropped_dup = dedup_by_final_url(checked, report=report, alias_lookup=alias_lookup)
         if dropped_dup:
             print(f"[INFO] 跳转目标地址 (final_url) 二次去重剔除 {dropped_dup} 条重复线路")

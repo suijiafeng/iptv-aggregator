@@ -58,13 +58,27 @@ class DedupOptimizationTests(unittest.TestCase):
         self.assertEqual(deduped[0].tvg_logo, "https://logo.example/cctv1.png")
         self.assertEqual(deduped[0].quality, "1080P")
 
-    def test_url_dedup_preserves_signed_query_order_and_encoding(self):
+    def test_source_dedup_ignores_query_but_keeps_first_signed_url(self):
         channels = [Channel("CCTV1", f"https://example.com/live.m3u8?{query}") for query in (
             "id=1&id=2&token=a%2Fb",
             "id=2&id=1&token=a%2Fb",
             "id=1&id=2&token=a%2fb",
         )]
-        self.assertEqual(dedup_channels(channels), channels)
+        first_url = channels[0].url
+        channels.append(Channel("CCTV1", "https://example.com:443/live.m3u8"))
+        self.assertEqual([ch.url for ch in dedup_channels(channels)], [first_url])
+
+    def test_source_dedup_uses_scheme_hostname_port_and_path(self):
+        rows = [
+            Channel("甲", "http://[2001:db8::1]:8000/live?id=1"),
+            Channel("乙", "http://[2001:db8::1]:8000/live?id=2#x", tvg_id="B"),
+            Channel("甲", "http://[2001:db8::1]:9000/live?id=1"),
+            Channel("甲", "https://[2001:db8::1]/live"),
+            Channel("甲", "http://[2001:db8::2]/live"),
+            Channel("甲", "http://[2001:db8::1]/Live"),
+        ]
+        self.assertEqual(dedup_channels(rows), rows)
+        self.assertEqual(rows[0].tvg_id, "")
 
     def test_local_stations_with_the_same_name_keep_independent_routes(self):
         channels = [
