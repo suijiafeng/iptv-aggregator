@@ -17,6 +17,11 @@
   "min_channel_retention_ratio": 0.60,
   "min_group_retention_ratio": 0.60,
   "allow_private_streams": false,
+  "exclude_hosts": [
+    "63.141.230.178",
+    "198.204.228.26",
+    "204.12.234.154"
+  ],
   "cache_file": "output/stream_cache.json",
   "exclude_keywords": [
     "测试",

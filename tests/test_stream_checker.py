@@ -7,8 +7,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from iptv.checker import check_stream, check_streams
+from iptv.checker import check_stream, check_streams, filter_placeholder_collisions
 from iptv.models import Channel, CheckResult
+from iptv.source_policy import is_excluded_host, normalize_excluded_hosts
 
 
 class StreamCheckerTests(unittest.TestCase):
@@ -192,6 +193,123 @@ class StreamCheckerTests(unittest.TestCase):
         result = check_stream("rtmp://example.com/live", timeout=1, max_latency_ms=1000)
         self.assertFalse(result.ok)
         self.assertEqual(result.status, "unsupported_protocol")
+
+    def test_excluded_hosts_matches_ip_port_and_subdomains(self):
+        blocked = normalize_excluded_hosts(["63.141.230.178", "204.12.234.154:88", "ads.example.com"])
+        self.assertTrue(is_excluded_host("http://63.141.230.178:82/gslb/zbdq5.m3u8?id=cctv1", blocked))
+        self.assertTrue(is_excluded_host("http://204.12.234.154:88/applive/102.m3u8", blocked))
+        self.assertFalse(is_excluded_host("http://204.12.234.154:82/live/cctv1.m3u8", blocked))
+        self.assertTrue(is_excluded_host("https://cdn.ads.example.com/live.m3u8", blocked))
+        self.assertFalse(is_excluded_host("https://good.example.com/live.m3u8", blocked))
+
+    def test_check_streams_rejects_redirects_to_excluded_hosts(self):
+        channels = [
+            Channel("CCTV1", "http://relay.example.com/live/cctv1.m3u8"),
+            Channel("CCTV2", "http://good.example.com/live/cctv2.m3u8"),
+        ]
+        fake_results = {
+            "http://relay.example.com/live/cctv1.m3u8": CheckResult(
+                True, 50.0, "ok", final_url="http://204.12.234.154:88/applive/102.m3u8?t=1&k=abc"
+            ),
+            "http://good.example.com/live/cctv2.m3u8": CheckResult(
+                True, 50.0, "ok", final_url="http://good.example.com/live/cctv2.m3u8"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {
+                "cache_file": str(Path(tmp) / "cache.json"),
+                "exclude_hosts": ["204.12.234.154"],
+            }
+            with patch("iptv.checker.check_stream", side_effect=lambda u, *_: fake_results[u]):
+                kept = check_streams(channels, cfg, alias_lookup={})
+        self.assertEqual([ch.name for ch, _ in kept], ["CCTV2"])
+
+    def test_placeholder_collisions_strip_ephemeral_tokens_but_keep_channel_ids(self):
+        ad_candidates = [
+            (
+                Channel("CCTV1", "http://a.example/cctv1"),
+                CheckResult(True, 30.0, "ok", final_url="http://204.12.234.154:88/applive/102.m3u8?u=1.1.1.1&t=100&k=aaa&a=tvzb0005"),
+            ),
+            (
+                Channel("CCTV7", "http://a.example/cctv7"),
+                CheckResult(True, 30.0, "ok", final_url="http://204.12.234.154:88/applive/102.m3u8?u=1.1.1.1&t=101&k=bbb&a=tvzb0005"),
+            ),
+            (
+                Channel("CETV1", "http://a.example/cetv1"),
+                CheckResult(True, 30.0, "ok", final_url="http://204.12.234.154:88/applive/102.m3u8?u=1.1.1.1&t=102&k=ccc&a=tvzb0005"),
+            ),
+            (
+                Channel("Movie1", "http://api.example/play.php?id=101&token=x"),
+                CheckResult(True, 30.0, "ok", final_url="http://api.example/play.php?id=101&token=x"),
+            ),
+            (
+                Channel("Movie2", "http://api.example/play.php?id=102&token=y"),
+                CheckResult(True, 30.0, "ok", final_url="http://api.example/play.php?id=102&token=y"),
+            ),
+            (
+                Channel("Movie3", "http://api.example/play.php?id=103&token=z"),
+                CheckResult(True, 30.0, "ok", final_url="http://api.example/play.php?id=103&token=z"),
+            ),
+        ]
+        kept, dropped = filter_placeholder_collisions(ad_candidates, threshold=3, alias_lookup={})
+        self.assertEqual([ch.name for ch, _ in kept], ["Movie1", "Movie2", "Movie3"])
+        self.assertEqual([ch.name for ch in dropped], ["CCTV1", "CCTV7", "CETV1"])
+
+    def test_host_cascade_wipes_tainted_ad_host_but_preserves_healthy_cdn(self):
+        # Tainted ad relay: 3 colliding channels + 1 non-colliding ad stream on same target/source host
+        candidates = [
+            (Channel("CCTV1", "http://bad.example/live/cctv1hd.m3u8"), CheckResult(True, 30.0, "ok", final_url="http://ad-cdn.example:88/applive/102.m3u8?t=1&k=a")),
+            (Channel("CCTV7", "http://bad.example/live/cctv7hd.m3u8"), CheckResult(True, 30.0, "ok", final_url="http://ad-cdn.example:88/applive/102.m3u8?t=2&k=b")),
+            (Channel("CETV1", "http://bad.example/live/cetv1hd.m3u8"), CheckResult(True, 30.0, "ok", final_url="http://ad-cdn.example:88/applive/102.m3u8?t=3&k=c")),
+            (Channel("CCTV2", "http://bad.example/live/cctv2hd.m3u8"), CheckResult(True, 30.0, "ok", final_url="http://ad-cdn.example:88/applive/yss.m3u8?t=4&k=d")),
+        ]
+        # Healthy CDN: 15 channels, 3 happen to hit a temporary slate (20% < 25% threshold)
+        for i in range(1, 13):
+            candidates.append((
+                Channel(f"Local{i}", f"http://good-cdn.example/live/ch{i}.m3u8"),
+                CheckResult(True, 30.0, "ok", final_url=f"http://good-cdn.example/live/ch{i}.m3u8"),
+            ))
+        for i in range(13, 16):
+            candidates.append((
+                Channel(f"Slate{i}", f"http://good-cdn.example/live/ch{i}.m3u8"),
+                CheckResult(True, 30.0, "ok", final_url="http://good-cdn.example/live/slate.m3u8"),
+            ))
+
+        kept, dropped = filter_placeholder_collisions(candidates, threshold=3, alias_lookup={})
+        kept_names = [ch.name for ch, _ in kept]
+        dropped_names = [ch.name for ch in dropped]
+        # Entire bad.example / ad-cdn.example wiped (including non-colliding CCTV2)
+        self.assertEqual(set(dropped_names), {"CCTV1", "CCTV7", "CETV1", "CCTV2", "Slate13", "Slate14", "Slate15"})
+        # All 12 healthy channels on good-cdn.example preserved!
+        self.assertEqual(kept_names, [f"Local{i}" for i in range(1, 13)])
+
+    def test_redirect_slug_mismatch_catches_hijack_without_hurting_legit_relays(self):
+        candidates = [
+            # Hijacked relay: 3 distinct named channels redirected to unrelated short stems (no URL collisions!)
+            (Channel("CCTV1", "http://hijack.example/live/cctv1hd.m3u8"), CheckResult(True, 30.0, "ok", final_url="http://ad2.example:88/applive/102.m3u8")),
+            (Channel("CCTV2", "http://hijack.example/live/cctv2hd.m3u8"), CheckResult(True, 30.0, "ok", final_url="http://ad2.example:88/applive/yss.m3u8")),
+            (Channel("CCTV4", "http://hijack.example/live/cctv4hd.m3u8"), CheckResult(True, 30.0, "ok", final_url="http://ad2.example:88/applive/mkt.m3u8")),
+            # Legitimate named relay: cctv1hd -> cctv1md, hnws -> hnwshd
+            (Channel("CCTV1", "http://good-relay.example/live/cctv1hd.m3u8"), CheckResult(True, 30.0, "ok", final_url="http://edge.example:82/live/cctv1md.m3u8")),
+            (Channel("湖南卫视", "http://good-relay.example/live/hnwshd.m3u8"), CheckResult(True, 30.0, "ok", final_url="http://edge.example:82/live/hnws.m3u8")),
+            (Channel("浙江卫视", "http://good-relay.example/live/zjwshd.m3u8"), CheckResult(True, 30.0, "ok", final_url="http://edge.example:82/live/zjwsmd.m3u8")),
+            # Legitimate numeric-ID relay (like migu/huya)
+            (Channel("南京十八", "http://migu-relay.example/838151753"), CheckResult(True, 30.0, "ok", final_url="http://migu.example/kailu/nanjingsb/index.m3u8")),
+            (Channel("南京教科", "http://migu-relay.example/838153729"), CheckResult(True, 30.0, "ok", final_url="http://migu.example/kailu/nanjingkj/index.m3u8")),
+            (Channel("CETV1", "http://migu-relay.example/923287154"), CheckResult(True, 30.0, "ok", final_url="http://migu.example/kailu/cetv1/index.m3u8")),
+            # Legitimate PHP proxy with numeric ?id= (e.g. huya.php?id=11342424)
+            (Channel("刘德华", "https://huya-proxy.example/huya.php?id=11342424"), CheckResult(True, 30.0, "ok", final_url="http://edge.huya.example/src/1394575547-10057.flv")),
+            (Channel("成龙", "https://huya-proxy.example/huya.php?id=11342386"), CheckResult(True, 30.0, "ok", final_url="http://edge.huya.example/src/1394565191-10057.flv")),
+            (Channel("王晶", "https://huya-proxy.example/huya.php?id=11602058"), CheckResult(True, 30.0, "ok", final_url="http://edge.huya.example/src/1524434111-10057.flv")),
+            # Legitimate PHP proxy redirecting pinyin abbreviations to full official pinyin slugs
+            (Channel("河北经济", "http://hebei.example/php/hebei.php?id=jjsh"), CheckResult(True, 30.0, "ok", final_url="https://tv.pull.hebtv.com/jishi/jingjishenghuo.m3u8")),
+            (Channel("河北都市", "http://hebei.example/php/hebei.php?id=hbds"), CheckResult(True, 30.0, "ok", final_url="https://tv.pull.hebtv.com/jishi/dushipindao.m3u8")),
+            (Channel("河北影视", "http://hebei.example/php/hebei.php?id=hbys"), CheckResult(True, 30.0, "ok", final_url="https://tv.pull.hebtv.com/zhibo/yingshijupindao.m3u8")),
+        ]
+        kept, dropped = filter_placeholder_collisions(candidates, threshold=3, alias_lookup={})
+        self.assertEqual(len(dropped), 3)
+        self.assertTrue(all("hijack.example" in ch.url for ch in dropped))
+        self.assertEqual(len(kept), 12)
 
 
 if __name__ == "__main__":

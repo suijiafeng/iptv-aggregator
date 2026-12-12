@@ -31,6 +31,8 @@ from iptv.source_policy import (
     backup_reduction_warning,
     channel_count,
     extend_retention_baseline,
+    is_excluded_host,
+    normalize_excluded_hosts,
     read_retention_baseline,
     refresh_retained_channels,
     snapshot_warning,
@@ -109,10 +111,16 @@ def main() -> None:
 
     # 公共订阅不应发布采集服务器自身的回环或局域网地址。
     allow_private_streams = config.get("allow_private_streams") is True
+    exclude_hosts = normalize_excluded_hosts(config.get("exclude_hosts"))
     before = len(channels)
     channels = [ch for ch in channels if stream_url_allowed(ch.url, allow_private=allow_private_streams)]
     if before != len(channels):
         print(f"[INFO] 已排除 {before - len(channels)} 条不可分发或格式无效的线路")
+    if exclude_hosts:
+        before_hosts = len(channels)
+        channels = [ch for ch in channels if not is_excluded_host(ch.url, exclude_hosts)]
+        if before_hosts != len(channels):
+            print(f"[INFO] 已屏蔽 {before_hosts - len(channels)} 条命中 exclude_hosts 黑名单的线路")
 
     # 2. 黑名单过滤（测速前剔除无用分类/关键词，含归并后的黑名单分组如地方频道）
     channels = filter_excluded_channels(
@@ -174,7 +182,11 @@ def main() -> None:
     previous_path = out_dir / "playlist.m3u"
     previous_text = previous_path.read_text(encoding="utf-8") if previous_path.is_file() else ""
     previous = parse_playlist(previous_text, "未分类")
-    previous = [ch for ch in previous if stream_url_allowed(ch.url, allow_private=allow_private_streams)]
+    previous = [
+        ch for ch in previous
+        if stream_url_allowed(ch.url, allow_private=allow_private_streams)
+        and not is_excluded_host(ch.url, exclude_hosts)
+    ]
     for ch in previous:
         qualify_local_channel(ch, alias_lookup)
     baseline = read_retention_baseline(previous_text) or [

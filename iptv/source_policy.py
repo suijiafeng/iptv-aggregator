@@ -6,6 +6,7 @@ import ipaddress
 import json
 import math
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import replace
 from urllib.parse import urlsplit
 
@@ -46,6 +47,43 @@ def stream_url_allowed(url: str, *, allow_private: bool = False) -> bool:
             and not all(part.isdigit() or part.startswith("0x") for part in host.split("."))
         )
     return address.is_global and not address.is_multicast
+
+
+def normalize_excluded_hosts(hosts: Iterable[str] | None) -> set[str]:
+    """Normalize configured blocked hosts (bare hostname/IP or host:port)."""
+    if not hosts:
+        return set()
+    normalized: set[str] = set()
+    for raw in hosts:
+        item = str(raw).strip().lower().rstrip(".")
+        if not item:
+            continue
+        if "://" in item:
+            parsed = urlsplit(item)
+            item = (parsed.netloc or parsed.hostname or "").lower().rstrip(".")
+        if item:
+            normalized.add(item)
+    return normalized
+
+
+def is_excluded_host(url: str, exclude_hosts: set[str] | Iterable[str] | None) -> bool:
+    """Return True if URL's host or host:port matches the excluded-hosts list."""
+    if not exclude_hosts:
+        return False
+    blocked = exclude_hosts if isinstance(exclude_hosts, set) else normalize_excluded_hosts(exclude_hosts)
+    if not blocked:
+        return False
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").rstrip(".").lower()
+        netloc = (parsed.netloc or "").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in blocked or netloc in blocked:
+        return True
+    return any(host.endswith(f".{entry}") for entry in blocked if ":" not in entry)
 
 
 def channel_count(channels: list[Channel], aliases: dict[str, str]) -> int:
