@@ -4,6 +4,13 @@
     "https://epg.112114.xyz/pp.xml",
     "https://live.fanmingming.com/e.xml"
   ],
+  "filters": {
+    "language": true,
+    "keywords": true,
+    "groups": true,
+    "builtins": true
+  },
+  "enable_stream_check": false,
   "max_sources_per_channel": 5,
   "placeholder_collision_threshold": 3,
   "check_timeout_seconds": 3,
@@ -106,6 +113,11 @@
     "音频",
     "radio"
   ],
+  "group_country_defaults": {
+    "央视频道": "CN",
+    "卫视频道": "CN",
+    "地方频道": "CN"
+  },
   "group_order": [
     "央视频道",
     "卫视频道",

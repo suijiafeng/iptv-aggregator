@@ -16,6 +16,23 @@ class ChannelOrderTests(unittest.TestCase):
                 actual = [(row.group, row.name, row.url) for row in parse_playlist(data, "other")]
                 self.assertEqual(actual, [(row.group, row.name, row.url) for row in expected])
 
+    def test_country_defaults_only_fill_unmarked_routes_in_configured_groups(self):
+        channels = [
+            Channel("CCTV5+", "https://example.com/1", "央视频道"),
+            Channel("甲", "https://example.com/2", "卫视频道", tvg_id="Station.hk@HD"),
+            Channel("乙", "https://example.com/3", "地方频道", extra_attrs={"tvg-country": "TW"}),
+            Channel("丙", "https://example.com/4", "国际海外"),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            write_outputs(channels, [], out, group_country_defaults={
+                "央视频道": "CN", "卫视频道": "CN", "地方频道": "CN",
+            })
+            rows = parse_playlist((out / "playlist.m3u").read_text(encoding="utf-8"), "other")
+            self.assertEqual({c.name: c.extra_attrs.get("tvg-country") for c in rows},
+                             {"CCTV5+": "CN", "甲": "HK", "乙": "TW", "丙": None})
+            self.assertEqual(channels[0].extra_attrs, {})
+
     def test_natural_order_in_all_groups_and_stable_route_ranking(self):
         cds = [
             Channel("CCTV10", "https://example.com/10", "央视频道"),

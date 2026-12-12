@@ -19,6 +19,27 @@ python3 merge_iptv.py --check
 
 配置文件见 `sources.json`。
 
+## 过滤与排查
+
+`sources.json` 的 `filters` 下有四个独立开关，缺省均为 `true`。将对应值设为 `false` 可关闭该项，无需清空词表。
+
+| 开关 | 作用 |
+| --- | --- |
+| `language` | 仅对设置了 `filter_language: true` 的上游检查语言或地区 |
+| `keywords` | 用 `exclude_keywords` 匹配原名与规范名 |
+| `groups` | 用 `exclude_groups` 匹配原始分组和归并后的分组 |
+| `builtins` | 排除纯日期占位和 GOOD 系列名称 |
+
+`channel_filter_exceptions` 仅豁免指定频道的指定词，对名称、原分组、归并分组都生效。地址限制、语言规则和测速独立执行。历史回退和覆盖基准会复核内容黑名单。历史文件不含原始来源，无法重新按来源判断语言。若清理后仍未达到发布门槛，保留旧文件并提示其中被屏蔽的线路数。
+
+`enable_stream_check` 默认关闭，命令行 `--check` 或 `--no-check` 优先。自动更新仍显式开启测速。需要查看过滤明细时运行
+
+```bash
+python3 merge_iptv.py --check --filter-report
+```
+
+控制台按阶段汇总。加上 `--filter-report` 会覆盖输出目录中的 `filter_report.jsonl`，每行记录阶段、原因、命中词、频道名和分组，不记录线路 URL。上游、历史、基准和回退分别计数，不能相加作为删除频道总数。未启用时不更新旧报告。
+
 ## 频道排序
 
 - 分组顺序仍由 `group_order` 控制。组内使用自然排序，例如 `CCTV1 → CCTV2 → CCTV10`、`体育2 → 体育10`。

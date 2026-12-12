@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from dataclasses import replace
 from pathlib import Path
 
 from .dedup import normalize_channel_key
@@ -63,6 +64,20 @@ def _ordered_routes(
     ]
 
 
+def _m3u_entry(ch: Channel, defaults: dict[str, str]) -> str:
+    """只在输出时补全已配置分组；不覆盖上游地区或规范 ID 中的地区。"""
+    attrs = ch.extra_attrs
+    if not defaults or any(attrs.get(k, "").strip() for k in ("tvg-country", "country")):
+        return ch.to_extinf()
+    country = defaults.get(ch.group)
+    if not country:
+        return ch.to_extinf()
+    guide = re.fullmatch(r"[A-Za-z0-9_.-]+\.([A-Za-z]{2})(?:@[^@]+)?", ch.tvg_id)
+    if guide:
+        country = guide[1].upper()
+    return replace(ch, extra_attrs={**attrs, "tvg-country": country}).to_extinf()
+
+
 def write_outputs(
     channels: list[Channel],
     epg_urls: list[str],
@@ -71,6 +86,7 @@ def write_outputs(
     alias_lookup: dict[str, str] | None = None,
     channel_priority: list[str] | None = None,
     retention_baseline: list[Channel] | None = None,
+    group_country_defaults: dict[str, str] | None = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -111,7 +127,8 @@ def write_outputs(
             RETENTION_BASELINE_PREFIX + encoded[start:start + _RETENTION_COMMENT_WIDTH]
             for start in range(0, len(encoded), _RETENTION_COMMENT_WIDTH)
         )
-    m3u_lines.extend(ch.to_extinf() for ch in ordered_channels)
+    defaults = group_country_defaults or {}
+    m3u_lines.extend(_m3u_entry(ch, defaults) for ch in ordered_channels)
     (out_dir / "playlist.m3u").write_text("\n".join(m3u_lines) + "\n", encoding="utf-8")
 
     # 输出 TXT（按分组聚合）

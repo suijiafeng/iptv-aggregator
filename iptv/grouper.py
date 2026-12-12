@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from .audit import FilterReport
 from .dedup import (
     CCTV_CHANNEL_KEY_RE,
     PROVINCE_KEYWORDS,
@@ -28,17 +29,21 @@ def _is_province_text(text: str) -> bool:
     return any(kw in text for kw in PROVINCE_KEYWORDS)
 
 
-def _matches_any(text_lower: str, patterns: list[str]) -> bool:
+def _matching_term(text_lower: str, patterns: list[str]) -> str:
     for pat in patterns:
         pat_lower = pat.strip().lower()
         if not pat_lower:
             continue
         if pat_lower.isascii():
             if re.search(rf"(?<![a-z0-9]){re.escape(pat_lower)}(?![a-z0-9])", text_lower):
-                return True
+                return pat_lower
         elif pat_lower in text_lower:
-            return True
-    return False
+            return pat_lower
+    return ""
+
+
+def _matches_any(text_lower: str, patterns: list[str]) -> bool:
+    return bool(_matching_term(text_lower, patterns))
 
 
 def normalize_group(
@@ -136,9 +141,12 @@ def filter_excluded_channels(
     alias_lookup: dict[str, str] | None = None,
     canonical_names: dict[str, str] | None = None,
     filter_exceptions: dict[str, list[str]] | None = None,
+    builtins_enabled: bool = True,
+    report: FilterReport | None = None,
+    stage: str = "内容",
 ) -> list[Channel]:
     """测速前先按黑名单关键词、原分组名及归并后分组名剔除不需要的频道，避免浪费测速耗时。"""
-    exclude_group_list = [to_simplified(g).strip().lower() for g in exclude_groups]
+    exclude_group_list = [to_simplified(g).strip().lower() for g in sorted(exclude_groups)]
     exclude_kw_list = [to_simplified(kw).strip().lower() for kw in exclude_keywords]
     exceptions_by_key = {
         normalize_channel_key(name, alias_lookup): {to_simplified(term).strip().lower() for term in terms}
@@ -147,32 +155,34 @@ def filter_excluded_channels(
     result: list[Channel] = []
     for ch in channels:
         raw_name = ch.name.strip()
-        if DATE_PLACEHOLDER_RE.match(raw_name) or RELIGIOUS_EXACT_RE.match(raw_name):
+        if builtins_enabled and (DATE_PLACEHOLDER_RE.match(raw_name) or RELIGIOUS_EXACT_RE.match(raw_name)):
+            if report:
+                report.record(ch, stage, "日期占位" if DATE_PLACEHOLDER_RE.match(raw_name) else "GOOD 频道")
             continue
         key = normalize_channel_key(raw_name, alias_lookup)
-        exceptions = exceptions_by_key.get(key)
-        raw_group_patterns = exclude_group_list
-        name_patterns = exclude_kw_list
-        if exceptions:
-            raw_group_patterns = [term for term in exclude_group_list if term not in exceptions]
-            name_patterns = [term for term in exclude_kw_list if term not in exceptions]
-        group_lower = to_simplified(ch.group.strip()).lower()
-        if _matches_any(group_lower, raw_group_patterns):
-            continue
-        name_lower = to_simplified(raw_name).lower()
-        canonical_name_lower = to_simplified((canonical_names or {}).get(key, raw_name)).lower()
-        if _matches_any(name_lower, name_patterns) or _matches_any(canonical_name_lower, name_patterns):
-            continue
-        if exclude_group_list and (group_mapping is not None or channel_group_mapping is not None):
-            resolved_group = normalize_group(
-                ch,
-                group_mapping or {},
-                channel_group_mapping=channel_group_mapping,
-                alias_lookup=alias_lookup,
-                canonical_names=canonical_names,
+        exceptions = exceptions_by_key.get(key, set())
+        groups = [term for term in exclude_group_list if term not in exceptions]
+        keywords = [term for term in exclude_kw_list if term not in exceptions]
+        canonical = (canonical_names or {}).get(key, raw_name)
+        reason = "原始分组"
+        term = _matching_term(to_simplified(ch.group.strip()).lower(), groups)
+        if not term:
+            reason = "频道名"
+            term = _matching_term(to_simplified(raw_name).lower(), keywords)
+        if not term and canonical != raw_name:
+            reason = "规范频道名"
+            term = _matching_term(to_simplified(canonical).lower(), keywords)
+        if not term and groups and (group_mapping is not None or channel_group_mapping is not None):
+            resolved = normalize_group(
+                ch, group_mapping or {}, channel_group_mapping=channel_group_mapping,
+                alias_lookup=alias_lookup, canonical_names=canonical_names,
             )
-            if exclude_group_list and _matches_any(resolved_group.lower(), exclude_group_list):
-                continue
+            reason = "归并分组"
+            term = _matching_term(to_simplified(resolved).lower(), groups)
+        if term:
+            if report:
+                report.record(ch, stage, reason, term)
+            continue
         result.append(ch)
     return result
 

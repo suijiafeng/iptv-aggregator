@@ -6,6 +6,7 @@ import re
 import unicodedata
 from urllib.parse import urlsplit, urlunsplit
 
+from .audit import FilterReport
 from .models import QUALITY_SUFFIX_RE, Channel, CheckResult
 
 BRACKET_META_RE = re.compile(r"[\(\[（【][^\)\]）】]*[\)\]）】]")
@@ -161,6 +162,8 @@ def dedup_channels(
     channels: list[Channel],
     max_per_channel: int = 0,
     alias_lookup: dict[str, str] | None = None,
+    *,
+    report: FilterReport | None = None,
 ) -> list[Channel]:
     """按规范化 URL 去重并合并元数据；当 max_per_channel > 0 时按规范化频道名限制单频道条数。"""
     seen_urls: dict[str, Channel] = {}
@@ -175,9 +178,13 @@ def dedup_channels(
         if existing is not None:
             if normalize_channel_key(existing.name, alias_lookup) == key:
                 _merge_channel_metadata(existing, ch)
+            if report:
+                report.record(ch, "去重", "原始地址重复")
             continue
         count = channel_counts.get(key, 0)
         if max_per_channel > 0 and count >= max_per_channel:
+            if report:
+                report.record(ch, "优选", "超过线路上限")
             continue
         seen_urls[norm_url] = ch
         channel_counts[key] = count + 1
@@ -188,6 +195,8 @@ def dedup_channels(
 def dedup_by_final_url(
     candidates: list[tuple[Channel, CheckResult]],
     alias_lookup: dict[str, str] | None = None,
+    *,
+    report: FilterReport | None = None,
 ) -> tuple[list[tuple[Channel, CheckResult]], int]:
     """测速后按 (频道, 规范化 final_url) 二次去重，优先保留延迟更低的一条并合并元数据与探测信息。"""
     ordered = sorted(candidates, key=lambda item: item[1].latency_ms)
@@ -210,6 +219,8 @@ def dedup_by_final_url(
                     existing_res.speed_kbps = res.speed_kbps
                 if res.stability_streak > existing_res.stability_streak:
                     existing_res.stability_streak = res.stability_streak
+                if report:
+                    report.record(ch, "去重", "跳转地址重复")
                 dropped += 1
                 continue
             seen_final_urls[dedup_key] = (ch, res)

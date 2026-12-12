@@ -14,6 +14,7 @@ from .dedup import (
     normalize_channel_key,
     qualify_local_channel,
 )
+from .audit import FilterReport
 from .models import QUALITY_SUFFIX_RE, Channel, CheckResult
 
 QUALITY_PRIORITY: dict[str, int] = {
@@ -137,10 +138,12 @@ def unify_channel_metadata(
     canon_name = _pick_canonical_name(key, channels, canonical_names=canonical_names)
     best_tvg_id = _pick_best_tvg_id(key, channels)
     best_logo = next((ch.tvg_logo for ch in channels if ch.tvg_logo), "")
-    best_country = next(
-        (ch.extra_attrs.get("tvg-country", "") for ch in channels if ch.extra_attrs.get("tvg-country")),
-        "",
-    )
+    countries = {
+        code.strip().upper()
+        for ch in channels
+        if (code := ch.extra_attrs.get("tvg-country") or ch.extra_attrs.get("country", "")).strip()
+    }
+    best_country = next(iter(countries)) if len(countries) == 1 else ""
     best_lang = next(
         (ch.extra_attrs.get("tvg-language", "") for ch in channels if ch.extra_attrs.get("tvg-language")),
         "",
@@ -152,7 +155,7 @@ def unify_channel_metadata(
         ch.tvg_name = canon_name
         if not ch.tvg_logo and best_logo:
             ch.tvg_logo = best_logo
-        if best_country:
+        if best_country and not (ch.extra_attrs.get("tvg-country") or ch.extra_attrs.get("country")):
             ch.extra_attrs["tvg-country"] = best_country
         if best_lang:
             ch.extra_attrs["tvg-language"] = best_lang
@@ -200,6 +203,8 @@ def rank_and_select(
     alias_lookup: dict[str, str] | None = None,
     canonical_names: dict[str, str] | None = None,
     prefer_ipv4: bool = True,
+    *,
+    report: FilterReport | None = None,
 ) -> list[Channel]:
     """综合画质、单跳延迟与实测吞吐排序，回填真实探测清晰度，统一元数据并按 Host 多样性截取最优前 N 条。"""
     grouped_by_channel: dict[str, list[tuple[Channel, CheckResult]]] = {}
@@ -213,6 +218,8 @@ def rank_and_select(
             ch.url = res.playback_url
         playback_url = _canonicalize_url(ch.url)
         if playback_url in used_playback_urls:
+            if report:
+                report.record(ch, "去重", "播放地址重复")
             continue
         used_playback_urls.add(playback_url)
         if res.detected_quality:
@@ -231,7 +238,13 @@ def rank_and_select(
         )
         all_group_channels = [ch for ch, _ in items]
         unify_channel_metadata(all_group_channels, key, canonical_names=canonical_names)
-        selected.extend(_select_diverse_routes(items, max_per_channel))
+        routes = _select_diverse_routes(items, max_per_channel)
+        if report and len(routes) < len(items):
+            kept_urls = {ch.url for ch in routes}
+            for ch, _ in items:
+                if ch.url not in kept_urls:
+                    report.record(ch, "优选", "超过线路上限")
+        selected.extend(routes)
 
     print(
         f"[INFO] 按画质与延迟优选后保留 {len(selected)} 条有效线路 (每频道最多 {max_per_channel} 条)"
