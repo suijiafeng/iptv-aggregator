@@ -1052,6 +1052,10 @@ def check_streams(
             status_counts["excluded_host"] += 1
             cache.pop(ch.url, None)
             continue
+        if res.ok and res.final_url and _is_redirect_slug_mismatch(ch.url, res.final_url):
+            status_counts["redirect_ad_hijack"] += 1
+            cache.pop(ch.url, None)
+            continue
         status_counts[res.status] += 1
         prev_entry = cache.get(ch.url)
         if res.ok:

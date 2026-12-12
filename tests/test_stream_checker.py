@@ -224,6 +224,25 @@ class StreamCheckerTests(unittest.TestCase):
                 kept = check_streams(channels, cfg, alias_lookup={})
         self.assertEqual([ch.name for ch, _ in kept], ["CCTV2"])
 
+    def test_check_streams_drops_single_ad_pool_redirect_without_hurting_other_channels(self):
+        channels = [
+            Channel("山东卫视", "http://204.12.221.218:8181/3m1080p/sdws.m3u8"),
+            Channel("CCTV1", "http://204.12.221.218:8181/3m1080p/cctv1.m3u8"),
+        ]
+        fake_results = {
+            "http://204.12.221.218:8181/3m1080p/sdws.m3u8": CheckResult(
+                True, 50.0, "ok", final_url="http://107.150.35.234:88/applive/mkt.m3u8?t=1&k=abc"
+            ),
+            "http://204.12.221.218:8181/3m1080p/cctv1.m3u8": CheckResult(
+                True, 50.0, "ok", final_url="http://204.12.242.162:82/live/cctv1.m3u8?jsbt=1"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {"cache_file": str(Path(tmp) / "cache.json")}
+            with patch("iptv.checker.check_stream", side_effect=lambda u, *_: fake_results[u]):
+                kept = check_streams(channels, cfg, alias_lookup={})
+        self.assertEqual([ch.name for ch, _ in kept], ["CCTV1"])
+
     def test_placeholder_collisions_strip_ephemeral_tokens_but_keep_channel_ids(self):
         ad_candidates = [
             (

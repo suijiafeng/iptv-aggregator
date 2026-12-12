@@ -160,7 +160,6 @@ CGTN阿语,https://0472.org/hls/cgtna.m3u8
 电视指南,http://192.151.150.154/live/dszn.m3u8
 老故事,http://38.75.136.137:98/gslb/dsdqpub/lgs.m3u8?auth=testpub
 老故事,http://204.12.221.218:8181/3m1080p/lgs.m3u8
-老故事,http://107.150.60.122/live/lgs.m3u8
 老故事,http://192.151.150.154/live/lgs.m3u8
 老故事,http://124.165.188.116:7788/884121956
 风云音乐,http://38.75.136.137:98/gslb/dsdqpub/fyyy.m3u8?auth=testpub
@@ -207,7 +206,6 @@ CGTN阿语,https://0472.org/hls/cgtna.m3u8
 广东卫视,http://204.12.221.218:8181/3m1080p/gdws.m3u8
 山东卫视,http://38.75.136.137:98/gslb/dsdqpub/sdwshd.m3u8?auth=testpub
 山东卫视,http://173.208.212.130:8181/720p/sdws.m3u8
-山东卫视,http://204.12.221.218:8181/3m1080p/sdws.m3u8
 山东卫视,http://107.150.60.122/live/sdwshd.m3u8
 山东卫视,http://192.151.150.154/live/sdwshd.m3u8
 安徽卫视,https://cdn.metvbox.stream/v2/live/hv5gxvmgu90u/b490f5a4578e0e98/708868.m3u8
@@ -298,7 +296,6 @@ CGTN阿语,https://0472.org/hls/cgtna.m3u8
 宁夏卫视,http://61.138.99.166:10080/hls/93/index.m3u8
 山西卫视,http://38.75.136.137:98/gslb/dsdqpub/sxwshd.m3u8?auth=testpub
 山西卫视,http://107.150.60.122/live/sxwshd.m3u8
-山西卫视,http://192.151.150.154/live/sxwshd.m3u8
 山西卫视,http://204.12.221.218:8181/3m1080p/sxws.m3u8
 山西卫视,http://110.72.84.47:808/hls/42/index.m3u8
 广西卫视,https://hlscdn.liangtv.cn/live/de0f97348eb84f62aa6b7d8cf0430770/dd505d87880c478f901f38560ca4d4e6.m3u8
@@ -849,7 +846,6 @@ YMG未来,http://l.cztvcloud.com/channels/lantian/SXyuhang3/720p.m3u8?
 磐石综合,http://stream5.jlntv.cn/ps/sd/live.m3u8
 磐石综合,http://stream5.jlntv.cn/ps/sd/live.m3u8?_upt=e05f429d1702757565
 福建新闻,http://38.75.136.137:98/gslb/dsdqbv/fjxw.m3u8?auth=test20251009
-福建新闻,http://107.150.60.122/live/fjxw.m3u8
 福建新闻,http://192.151.150.154/live/fjxw.m3u8
 福建新闻,http://204.12.221.218:8181/3m1080p/fjxw.m3u8
 福建新闻,http://173.208.212.130:8181/720p/fjxw.m3u8
@@ -933,7 +929,6 @@ YMG未来,http://l.cztvcloud.com/channels/lantian/SXyuhang3/720p.m3u8?
 邯郸科技教育,https://jwcdnqx.hebyun.com.cn/live/hdkj/1500k/tzwj_video.m3u8?zhebd
 都安综合,https://lives.myun.tv/live/lgo97185.m3u8
 重庆新闻,http://38.75.136.137:98/gslb/dsdqpub/cqxw.m3u8?auth=testpub
-重庆汽摩,http://38.75.136.137:98/gslb/dsdqbv/cqqm.m3u8?auth=test20251009
 重庆汽摩,http://192.151.150.154/live/cqqm.m3u8
 重庆汽摩,http://107.150.60.122/live/cqqm.m3u8
 重庆汽摩,http://204.12.221.218:8181/3m1080p/cqqm.m3u8
@@ -1433,7 +1428,6 @@ Cartoon Network,http://103.255.250.188:5002/cs25.m3u8?channel=zhongying&gid=cs25
 哈哈炫动,http://192.151.150.154/live/xdkthd.m3u8
 哈哈炫动,http://173.208.212.130:8181/720p/xdkthd.m3u8
 哈哈炫动,http://sagrad.org:8181/3m1080p/xdkthd.m3u8
-哈哈炫动,http://107.150.60.122/live/xdkthd.m3u8
 哈哈炫动,http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_XUANDONG/G_XUANDONG.m3u8
 喜羊羊与灰太狼,https://live.metshop.top/huya/23865080
 嘉佳卡通,http://38.75.136.137:98/gslb/dsdqpub/gdjjkt.m3u8?auth=testpub
