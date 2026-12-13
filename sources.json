@@ -10,12 +10,12 @@
     "groups": true,
     "builtins": true
   },
-  "enable_stream_check": false,
+  "enable_stream_check": true,
   "max_sources_per_channel": 5,
   "preferred_hosts_per_channel": 3,
-  "placeholder_collision_threshold": 3,
-  "check_timeout_seconds": 3,
-  "max_latency_ms": 2500,
+  "placeholder_collision_threshold": 2,
+  "check_timeout_seconds": 5,
+  "max_latency_ms": 5000,
   "check_workers": 50,
   "max_workers_per_host": 12,
   "prefer_ipv4": true,
@@ -122,7 +122,23 @@
     "广播",
     "收音机",
     "音频",
-    "radio"
+    "radio",
+    "auto",
+    "business",
+    "classic",
+    "comedy",
+    "culture",
+    "documentary",
+    "education",
+    "lifestyle",
+    "music",
+    "outdoor",
+    "public",
+    "relax",
+    "science",
+    "travel",
+    "undefined",
+    "xxx"
   ],
   "group_country_defaults": {
     "央视频道": "CN",
@@ -203,7 +219,7 @@
   "channel_filter_exceptions": {
     "CCTV5": ["体育", "体育频道", "sport", "sports"],
     "CCTV5+": ["体育", "体育频道", "sport", "sports"],
-    "CCTV9": ["记录", "纪录"],
+    "CCTV9": ["记录", "纪录", "documentary"],
     "CCTV16": ["体育", "体育频道", "sport", "sports"]
   },
   "allowed_groups": [
@@ -297,8 +313,15 @@
       "enabled": true
     },
     {
-      "name": "台湾频道 (iptv-org)",
-      "url": "https://raw.githubusercontent.com/iptv-org/iptv/refs/heads/master/streams/tw.m3u",
+      "name": "国语频道 (iptv-org cmn)",
+      "url": "https://iptv-org.github.io/iptv/languages/cmn.m3u",
+      "default_group": "国内频道",
+      "filter_language": false,
+      "enabled": true
+    },
+    {
+      "name": "粤语频道 (iptv-org yue)",
+      "url": "https://iptv-org.github.io/iptv/languages/yue.m3u",
       "default_group": "港澳台",
       "filter_language": false,
       "enabled": true
@@ -311,9 +334,16 @@
       "enabled": true
     },
     {
-      "name": "日本频道 (iptv-org)",
-      "url": "https://raw.githubusercontent.com/iptv-org/iptv/refs/heads/master/streams/jp.m3u",
-      "default_group": "国外台",
+      "name": "英语频道 (iptv-org eng)",
+      "url": "https://iptv-org.github.io/iptv/languages/eng.m3u",
+      "default_group": "国际海外",
+      "filter_language": false,
+      "enabled": true
+    },
+    {
+      "name": "日语频道 (iptv-org jpn)",
+      "url": "https://iptv-org.github.io/iptv/languages/jpn.m3u",
+      "default_group": "国际海外",
       "filter_language": false,
       "enabled": true
     },

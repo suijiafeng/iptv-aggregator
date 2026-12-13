@@ -60,7 +60,7 @@ jobs:
           json.dump(cfg, open(sys.argv[1], "w", encoding="utf-8"), ensure_ascii=False)
           PY
           fi
-          python3 merge_iptv.py -c "$CONFIG" --check --max-latency 2500
+          python3 merge_iptv.py -c "$CONFIG" --check --max-latency 5000
 
       - name: Commit and push updated playlists
         run: |
