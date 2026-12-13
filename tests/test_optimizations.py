@@ -153,7 +153,9 @@ class CheckerOptimizationTests(unittest.TestCase):
                 first = check_streams(channels, {"cache_file": str(cache_path)}, alias_lookup={})
                 self.assertEqual(first[0][1].stability_streak, 1)
                 saved = json.loads(cache_path.read_text(encoding="utf-8"))
-                self.assertEqual(set(saved.keys()), {"https://example.com/alive", "https://example.com/dead"})
+                self.assertEqual({k for k in saved if not k.startswith("sha256:")},
+                                 {"https://example.com/alive", "https://example.com/dead"})
+                self.assertEqual([v["history"] for v in saved.values() if v["status"] == "slow"], ["0"])
                 self.assertEqual(saved["https://example.com/alive"]["streak"], 1)
 
                 second = check_streams(channels, {"cache_file": str(cache_path)}, alias_lookup={})
@@ -377,6 +379,20 @@ class RankerOptimizationTests(unittest.TestCase):
             ["https://host1.example/a", "https://host2.example/a", "https://host3.example/a"],
         )
 
+    def test_same_host_penalty_accumulates_without_forcing_slow_backups(self):
+        routes = [
+            (Channel("CCTV1", "https://a.example/1"), CheckResult(True, 50, "ok")),
+            (Channel("CCTV1", "https://a.example:8443/2"), CheckResult(True, 60, "ok")),
+            (Channel("CCTV1", "https://a.example/3"), CheckResult(True, 70, "ok")),
+            (Channel("CCTV1", "https://b.example/1"), CheckResult(True, 200, "ok")),
+            (Channel("CCTV1", "https://c.example/1"), CheckResult(True, 900, "ok")),
+        ]
+        # 同主机调整后分别为 50、160、270，另两台为 200、900。
+        for limit, order in [(3, [0, 1, 3]), (5, [0, 1, 3, 2, 4]), (0, [0, 1, 3, 2, 4])]:
+            with self.subTest(limit=limit):
+                selected = rank_and_select(routes, max_per_channel=limit)
+                self.assertEqual(selected, [routes[i][0] for i in order])
+
     def test_per_hop_latency_and_throughput_ranking(self):
         slow_throughput = Channel("CCTV1", "https://a.example/1")
         fast_hls = Channel("CCTV1", "https://b.example/1")
@@ -389,7 +405,7 @@ class RankerOptimizationTests(unittest.TestCase):
             ],
             max_per_channel=3,
         )
-        # fast_hls: 130 - 30 = 100; direct: 180 - 10 = 170; slow_throughput: 100 + 300 = 400
+        # fast_hls: 208 - 35 = 173; direct: 180 + 112.5 = 292.5; slow_throughput: 100 + 285 = 385
         self.assertEqual([ch.url for ch in selected], [fast_hls.url, direct.url, slow_throughput.url])
 
     def test_channel_priority_ordering_in_writer(self):
@@ -428,17 +444,17 @@ class RankerOptimizationTests(unittest.TestCase):
         )
         self.assertEqual([ch.url for ch in selected_no_pref], [v6.url, v4.url])
 
-    def test_stability_streak_and_cetv_canonical_name(self):
+    def test_stability_history_and_cetv_canonical_name(self):
         stable = Channel("CETV-3", "https://stable.example/1")
         fresh = Channel("CETV3", "https://fresh.example/1")
         selected = rank_and_select(
             [
-                (fresh, CheckResult(True, 100, "ok", stability_streak=1)),
-                (stable, CheckResult(True, 140, "ok", stability_streak=8)),
+                (fresh, CheckResult(True, 100, "ok", history="1")),
+                (stable, CheckResult(True, 140, "ok", history="11111111")),
             ],
             max_per_channel=2,
         )
-        # stable: 140 - 80 = 60; fresh: 100 - 10 = 90
+        # stable: 140 - 120 = 20; fresh: 100
         self.assertEqual([ch.url for ch in selected], [stable.url, fresh.url])
         self.assertEqual(selected[0].name, "CETV3")
 

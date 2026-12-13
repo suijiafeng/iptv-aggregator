@@ -10,11 +10,10 @@ from dataclasses import replace
 from .audit import FilterReport
 from .collisions import _is_redirect_slug_mismatch, filter_placeholder_collisions
 from .dedup import _merge_channel_metadata, source_group
+from .history import Cache, DEAD_CACHE_STATUSES, record_outcomes, with_history
 from .models import Channel, CheckResult
 from .source_policy import is_excluded_host
 
-DEAD_CACHE_STATUSES = {"http_404", "http_410"}
-Cache = dict[str, dict[str, object]]
 Probe = tuple[Channel, CheckResult]
 
 
@@ -64,15 +63,14 @@ def select_candidates(
     evidence: list[Probe] = []
     counts: Counter[str] = Counter()
     attempted = 0
+    outcomes: dict[str, str] = {}
 
     def reject(ch: Channel, reason: str) -> None:
         counts[reason] += 1
         if report:
             report.record(ch, "测速", reason)
-        if reason in DEAD_CACHE_STATUSES:
-            cache[ch.url] = {"status": reason, "checked_at": time.time()}
-        else:
-            cache.pop(ch.url, None)
+        if reason not in {"host_unreachable", "unsupported_protocol", "excluded_host"}:
+            outcomes[ch.url] = reason
 
     while pending:
         batch = [groups[i].popleft() for i in pending]
@@ -107,18 +105,15 @@ def select_candidates(
         pending = [i for i, group in enumerate(groups) if group and i not in winners]
 
     kept = []
-    checked_at = time.time()
+    outcomes.update((ch.url, "ok") for ch, _ in winners.values())
+    record_outcomes(cache, outcomes)
     for i in sorted(winners):
         ch, res = winners[i]
-        prev = cache.get(ch.url, {})
-        streak = int(prev.get("streak", 0)) + 1 if prev.get("status") == "ok" else 1
-        kept.append((ch, replace(res, stability_streak=streak)))
+        kept.append((ch, with_history(res, cache[ch.url])))
         for other in groups[i]:
             _merge_channel_metadata(ch, other)
             if report:
                 report.record(other, "去重", "同组已有可用线路")
-    for ch, res in kept:
-        cache[ch.url] = {"status": "ok", "streak": res.stability_streak, "checked_at": checked_at}
     summary = ", ".join(f"{name}={n}" for name, n in counts.most_common(6))
     print(f"[INFO] 测速完成: 可用 {len(kept)} 组，尝试 {attempted} 条" + (f" ({summary})" if summary else ""))
     return kept

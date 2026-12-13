@@ -105,7 +105,10 @@ def main() -> None:
             report=report, no_cache=args.no_cache, refresh_cache=args.refresh_cache,
             ffprobe=args.ffprobe or config.get("enable_ffprobe") is True,
         )
-        checked, dropped_dup = dedup_by_final_url(checked, report=report, alias_lookup=alias_lookup)
+        prefer_ipv4 = config.get("prefer_ipv4", True) is not False
+        checked, dropped_dup = dedup_by_final_url(
+            checked, report=report, alias_lookup=alias_lookup, prefer_ipv4=prefer_ipv4,
+        )
         if dropped_dup:
             print(f"[INFO] 跳转目标地址 (final_url) 二次去重剔除 {dropped_dup} 条重复线路")
         channels = rank_and_select(
@@ -113,7 +116,7 @@ def main() -> None:
             max_per_channel=max_per_channel,
             alias_lookup=alias_lookup,
             canonical_names=canonical_names,
-            prefer_ipv4=config.get("prefer_ipv4", True) is not False,
+            prefer_ipv4=prefer_ipv4,
         )
 
     out_dir = Path(args.output)

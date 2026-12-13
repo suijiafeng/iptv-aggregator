@@ -70,7 +70,9 @@ class CandidateTests(unittest.TestCase):
                 CheckResult(True, 20, "ok"), CheckResult(True, 30, "ok"),
             ], ffprobe=True)
         self.assertEqual(kept, self.rows[2:])
-        self.assertEqual(set(json.loads(self.path.read_text())), {self.rows[2].url})
+        saved = json.loads(self.path.read_text())
+        self.assertEqual([k for k in saved if not k.startswith("sha256:")], [self.rows[2].url])
+        self.assertEqual([v["history"] for v in saved.values() if v["status"] == "ffprobe"], ["0"])
 
     def test_cross_channel_identity_survives_ranking(self):
         self.rows = [self.rows[0], Channel("CCTV2", self.rows[1].url)]

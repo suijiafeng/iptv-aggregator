@@ -23,7 +23,7 @@ NON_MEDIA_CONTENT_TYPES = (
     "text/xml",
     "image/",
 )
-MEDIA_PROBE_BYTES = 16384
+MEDIA_PROBE_BYTES = 32768
 MEDIA_PROBE_RANGE = f"bytes=0-{MEDIA_PROBE_BYTES - 1}"
 
 
@@ -50,10 +50,10 @@ def _open_with_range_fallback(
 
 
 def _calc_speed_kbps(byte_count: int, read_seconds: float) -> float:
-    """根据采样读取字节数与耗时估算吞吐速率（KB/s），样本过小时返回 0。"""
+    """根据采样读取字节数与耗时估算吞吐速率（kbps，1000 bit/s），样本过小时返回 0。"""
     if byte_count < 8192 or read_seconds <= 0:
         return 0.0
-    return (byte_count / 1024.0) / max(read_seconds, 0.001)
+    return byte_count * 8 / 1000 / max(read_seconds, 0.001)
 
 
 def _is_audio_only_url(url: str) -> bool:

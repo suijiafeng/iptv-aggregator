@@ -187,7 +187,13 @@ def load_stream_cache(cache_path: Path) -> dict[str, dict[str, object]]:
         return {}
     try:
         data = json.loads(cache_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        return {
+            url: entry for url, entry in data.items()
+            if isinstance(entry, dict) and isinstance(entry.get("checked_at"), (int, float))
+            and isinstance(entry.get("status"), str)
+        }
     except Exception:
         return {}
 

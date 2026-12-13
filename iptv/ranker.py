@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 import re
 from urllib.parse import urlsplit
 
@@ -16,46 +15,9 @@ from .dedup import (
 )
 from .audit import FilterReport
 from .models import QUALITY_SUFFIX_RE, Channel, CheckResult
+from .scoring import route_sort_key
 
-QUALITY_PRIORITY: dict[str, int] = {
-    "8K": 6,
-    "4K": 5,
-    "UHD": 5,
-    "超高清": 5,
-    "蓝光": 4,
-    "1080P": 3,
-    "FHD": 3,
-    "超清": 3,
-    "1080I": 2,
-    "720P": 2,
-    "HD": 2,
-    "高清": 2,
-}
-
-# 每高一级画质给予的等效延迟加分（毫秒）：避免高延迟“假高清”压倒极速流畅源
-QUALITY_LATENCY_BONUS_MS = 80.0
-LOW_SPEED_KBPS = 200.0
-LOW_SPEED_PENALTY_MS = 300.0
-MAX_SPEED_BONUS_MS = 120.0
-IPV6_LITERAL_PENALTY_MS = 150.0
-STABILITY_BONUS_PER_STREAK_MS = 10.0
-MAX_STABILITY_BONUS_MS = 100.0
-
-
-def _is_ipv6_literal_url(url: str) -> bool:
-    host = (urlsplit(url).hostname or "").strip()
-    if not host:
-        return False
-    try:
-        return ipaddress.ip_address(host).version == 6
-    except ValueError:
-        return False
-
-
-def _quality_score(quality: str) -> int:
-    if not quality:
-        return 0
-    return QUALITY_PRIORITY.get(quality.strip().upper(), QUALITY_PRIORITY.get(quality.strip(), 0))
+SAME_HOST_PENALTY_MS = 100.0
 
 
 def _pick_best_tvg_id(key: str, channels: list[Channel]) -> str:
@@ -161,40 +123,23 @@ def unify_channel_metadata(
             ch.extra_attrs["tvg-language"] = best_lang
 
 
-def _route_sort_key(
-    item: tuple[Channel, CheckResult], *, prefer_ipv4: bool = True
-) -> tuple[float, float, float]:
-    """综合单跳延迟、实测吞吐速率、画质与 IPv4 兼容性打分。"""
-    ch, res = item
-    per_hop_ms = res.latency_ms / max(res.hops, 1)
-    quality_bonus = _quality_score(ch.quality) * QUALITY_LATENCY_BONUS_MS
-    speed_adjust = 0.0
-    if res.speed_kbps > 0:
-        if res.speed_kbps < LOW_SPEED_KBPS:
-            speed_adjust = LOW_SPEED_PENALTY_MS
-        else:
-            speed_adjust = -min(res.speed_kbps / 100.0, MAX_SPEED_BONUS_MS)
-    ipv6_penalty = IPV6_LITERAL_PENALTY_MS if (prefer_ipv4 and _is_ipv6_literal_url(ch.url)) else 0.0
-    stability_bonus = min(max(res.stability_streak, 0) * STABILITY_BONUS_PER_STREAK_MS, MAX_STABILITY_BONUS_MS)
-    effective_ms = per_hop_ms - quality_bonus - stability_bonus + speed_adjust + ipv6_penalty
-    return (effective_ms, per_hop_ms, res.latency_ms)
-
-
-def _select_diverse_routes(items: list[tuple[Channel, CheckResult]], limit: int) -> list[Channel]:
-    """按综合排序结果优先覆盖不同 Host 以提升容灾，再用同 Host 备选补足至 limit 条。"""
-    if limit <= 0 or len(items) <= limit:
-        return [ch for ch, _ in items]
-    primary: list[Channel] = []
-    overflow: list[Channel] = []
-    seen_hosts: set[str] = set()
-    for ch, _ in items:
+def _select_diverse_routes(ranked: list[tuple[float, Channel]], limit: int) -> list[Channel]:
+    """输入按基础分升序排列。同一主机内顺序不变，第 n 条累加 n-1 次惩罚。"""
+    host_counts: dict[str, int] = {}
+    adjusted: list[tuple[float, Channel]] = []
+    for score, ch in ranked:
         host = (urlsplit(ch.url).hostname or "").lower()
-        if host and host not in seen_hosts:
-            seen_hosts.add(host)
-            primary.append(ch)
-        else:
-            overflow.append(ch)
-    return (primary + overflow)[:limit]
+        if host:
+            count = host_counts.get(host, 0)
+            score += count * SAME_HOST_PENALTY_MS
+            host_counts[host] = count + 1
+        adjusted.append((score, ch))
+
+    # 调整后同分时保持原有综合排名。
+    adjusted.sort(key=lambda item: item[0])
+    if limit > 0:
+        adjusted = adjusted[:limit]
+    return [ch for _, ch in adjusted]
 
 
 def rank_and_select(
@@ -208,40 +153,37 @@ def rank_and_select(
 ) -> list[Channel]:
     """综合画质、单跳延迟与实测吞吐排序，回填真实探测清晰度，统一元数据并按 Host 多样性截取最优前 N 条。"""
     grouped_by_channel: dict[str, list[tuple[Channel, CheckResult]]] = {}
-    order_keys: list[str] = []
-    used_playback_urls: set[tuple[str, str]] = set()
     for ch, res in candidates:
         if not res.ok:
             continue
         qualify_local_channel(ch, alias_lookup)
         if res.playback_url:
             ch.url = res.playback_url
-        key = normalize_channel_key(ch.name, alias_lookup=alias_lookup)
-        playback_url = (key, _canonicalize_url(ch.url))
-        if playback_url in used_playback_urls:
-            if report:
-                report.record(ch, "去重", "播放地址重复")
-            continue
-        used_playback_urls.add(playback_url)
         if res.detected_quality:
             ch.quality = res.detected_quality
-        if key not in grouped_by_channel:
-            grouped_by_channel[key] = []
-            order_keys.append(key)
-        grouped_by_channel[key].append((ch, res))
+        key = normalize_channel_key(ch.name, alias_lookup=alias_lookup)
+        grouped_by_channel.setdefault(key, []).append((ch, res))
 
     selected: list[Channel] = []
-    for key in order_keys:
-        items = sorted(
-            grouped_by_channel[key],
-            key=lambda item: _route_sort_key(item, prefer_ipv4=prefer_ipv4),
-        )
-        all_group_channels = [ch for ch, _ in items]
+    for key, items in grouped_by_channel.items():
+        scored = [(route_sort_key(item, prefer_ipv4=prefer_ipv4), item[0]) for item in items]
+        scored.sort(key=lambda item: item[0])
+        ranked: list[tuple[float, Channel]] = []
+        used_playback_urls: set[str] = set()
+        for score, ch in scored:
+            url = _canonicalize_url(ch.url)
+            if url in used_playback_urls:
+                if report:
+                    report.record(ch, "去重", "播放地址重复")
+                continue
+            used_playback_urls.add(url)
+            ranked.append((score[0], ch))
+        all_group_channels = [ch for _, ch in ranked]
         unify_channel_metadata(all_group_channels, key, canonical_names=canonical_names)
-        routes = _select_diverse_routes(items, max_per_channel)
-        if report and len(routes) < len(items):
+        routes = _select_diverse_routes(ranked, max_per_channel)
+        if report and len(routes) < len(ranked):
             kept_urls = {ch.url for ch in routes}
-            for ch, _ in items:
+            for ch in all_group_channels:
                 if ch.url not in kept_urls:
                     report.record(ch, "优选", "超过线路上限")
         selected.extend(routes)

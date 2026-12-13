@@ -58,7 +58,8 @@ class CheckResult:
     final_url: str = ""
     content_hash: str = ""
     detected_quality: str = ""
-    speed_kbps: float = 0.0
+    speed_kbps: float = 0.0  # 千比特/秒，0 表示样本不足
     hops: int = 1
     stability_streak: int = 0
     playback_url: str = ""
+    history: str = ""  # 按时间从旧到新，1 成功、0 失败

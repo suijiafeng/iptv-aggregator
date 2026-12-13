@@ -7,6 +7,7 @@ import unicodedata
 from urllib.parse import urlsplit, urlunsplit
 
 from .audit import FilterReport
+from .scoring import route_sort_key
 from .models import QUALITY_SUFFIX_RE, Channel, CheckResult
 
 BRACKET_META_RE = re.compile(r"[\(\[（【][^\)\]）】]*[\)\]）】]")
@@ -62,15 +63,17 @@ def _canonicalize_url(url: str) -> str:
     return urlunsplit((scheme, netloc, parsed.path, parsed.query, ""))
 
 
-def _merge_channel_metadata(target: Channel, source: Channel) -> None:
-    """将重复线路上更丰富的元数据补齐到保留线路上，避免先来先得丢台标/EPG/画质。"""
+def _merge_channel_metadata(target: Channel, source: Channel, *, same_url: bool = False) -> None:
+    """补齐台标和 EPG 等频道信息，仅相同入口可补充声明画质。"""
     if not target.tvg_id and source.tvg_id:
         target.tvg_id = source.tvg_id
     if not target.tvg_logo and source.tvg_logo:
         target.tvg_logo = source.tvg_logo
-    if not target.quality and source.quality:
+    if same_url and not target.quality and source.quality:
         target.quality = source.quality
     for k, v in source.extra_attrs.items():
+        if not same_url and k not in {"tvg-country", "country", "tvg-language"}:
+            continue
         if k not in target.extra_attrs and v:
             target.extra_attrs[k] = v
 
@@ -197,7 +200,7 @@ def dedup_channels(
         norm_url = (key, origin, variant)
         existing = seen_urls.get(norm_url)
         if existing is not None:
-            _merge_channel_metadata(existing, ch)
+            _merge_channel_metadata(existing, ch, same_url=_canonicalize_url(existing.url) == _canonicalize_url(ch.url))
             if report:
                 report.record(ch, "去重", "原始地址重复")
             continue
@@ -217,9 +220,10 @@ def dedup_by_final_url(
     alias_lookup: dict[str, str] | None = None,
     *,
     report: FilterReport | None = None,
+    prefer_ipv4: bool = True,
 ) -> tuple[list[tuple[Channel, CheckResult]], int]:
-    """测速后按 (频道, 规范化 final_url) 二次去重，优先保留延迟更低的一条并合并元数据与探测信息。"""
-    ordered = sorted(candidates, key=lambda item: item[1].latency_ms)
+    """同频道跳转到同一地址时保留综合排名最优的完整探测记录。"""
+    ordered = sorted(candidates, key=lambda item: route_sort_key(item, prefer_ipv4=prefer_ipv4))
     seen_final_urls: dict[tuple[str, str], tuple[Channel, CheckResult]] = {}
     kept: list[tuple[Channel, CheckResult]] = []
     dropped = 0
@@ -231,14 +235,7 @@ def dedup_by_final_url(
             dedup_key = (ch_key, _canonicalize_url(res.final_url))
             existing = seen_final_urls.get(dedup_key)
             if existing is not None:
-                existing_ch, existing_res = existing
-                _merge_channel_metadata(existing_ch, ch)
-                if not existing_res.detected_quality and res.detected_quality:
-                    existing_res.detected_quality = res.detected_quality
-                if res.speed_kbps > existing_res.speed_kbps:
-                    existing_res.speed_kbps = res.speed_kbps
-                if res.stability_streak > existing_res.stability_streak:
-                    existing_res.stability_streak = res.stability_streak
+                _merge_channel_metadata(existing[0], ch)
                 if report:
                     report.record(ch, "去重", "跳转地址重复")
                 dropped += 1
