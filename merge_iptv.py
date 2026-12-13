@@ -15,6 +15,7 @@ from iptv import (
 from iptv.audit import FilterReport
 from iptv.filters import FilterPolicy
 from iptv.publish import publish
+from iptv.resolution import enrich_resolutions
 
 
 def collect_channels(config: dict, policy: FilterPolicy) -> list[Channel]:
@@ -99,11 +100,16 @@ def main() -> None:
     channels = policy.content(channels, "分组后", grouped=True)
 
     # 检测质量、跳转去重和线路优选。
+    out_dir = Path(args.output)
     if check and channels:
         checked = check_streams(
             channels, config, alias_lookup=alias_lookup,
             report=report, no_cache=args.no_cache, refresh_cache=args.refresh_cache,
             ffprobe=args.ffprobe or config.get("enable_ffprobe") is True,
+        )
+        enrich_resolutions(
+            checked, config, out_dir, alias_lookup,
+            no_cache=args.no_cache, refresh_cache=args.refresh_cache,
         )
         prefer_ipv4 = config.get("prefer_ipv4", True) is not False
         checked, dropped_dup = dedup_by_final_url(
@@ -114,12 +120,12 @@ def main() -> None:
         channels = rank_and_select(
             checked, report=report,
             max_per_channel=max_per_channel,
+            preferred_hosts=int(config.get("preferred_hosts_per_channel", 3)),
             alias_lookup=alias_lookup,
             canonical_names=canonical_names,
             prefer_ipv4=prefer_ipv4,
         )
 
-    out_dir = Path(args.output)
     publish(channels, config, out_dir, policy, check)
     report.finish(out_dir)
 

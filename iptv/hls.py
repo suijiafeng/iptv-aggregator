@@ -158,6 +158,9 @@ def _probe_hls_master(
 
         if not result.detected_quality:
             result.detected_quality = quality
+            size = attrs.get("RESOLUTION", "").lower()
+            if re.fullmatch(r"[1-9]\d{0,4}x[1-9]\d{0,4}", size):
+                result.manifest_size = size
         referenced = [
             (kind, attrs[kind]) for kind in HLS_RENDITION_TYPES
             if attrs.get(kind) and attrs[kind].upper() != "NONE"
@@ -372,6 +375,7 @@ def _probe_hls_uri(
                 "ok",
                 final_url=base_url,
                 content_hash=hashlib.sha1(seg_chunk).hexdigest(),
+                media_sample=seg_chunk if media_type == "VIDEO" else b"",
                 speed_kbps=_calc_speed_kbps(len(seg_chunk), read_seconds),
                 hops=1,
             )

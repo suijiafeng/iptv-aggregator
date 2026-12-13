@@ -390,8 +390,25 @@ class RankerOptimizationTests(unittest.TestCase):
         # 同主机调整后分别为 50、160、270，另两台为 200、900。
         for limit, order in [(3, [0, 1, 3]), (5, [0, 1, 3, 2, 4]), (0, [0, 1, 3, 2, 4])]:
             with self.subTest(limit=limit):
-                selected = rank_and_select(routes, max_per_channel=limit)
+                selected = rank_and_select(routes, max_per_channel=limit, preferred_hosts=0)
                 self.assertEqual(selected, [routes[i][0] for i in order])
+
+    def test_preferred_hosts_preserve_best_then_fill_remaining_slots(self):
+        routes = [
+            (Channel("甲", f"https://{host}/{i}"), CheckResult(True, delay, "ok"))
+            for i, (host, delay) in enumerate([
+                ("a.example", 50), ("a.example:8080", 60), ("a.example", 70),
+                ("b.example", 450), ("c.example", 600), ("d.example", 800),
+            ])
+        ]
+        for limit, target, expected in [
+            (5, 3, [0, 3, 4, 1, 2]), (2, 3, [0, 3]), (1, 3, [0]),
+            (3, 2, [0, 3, 1]), (0, 3, [0, 3, 4, 1, 2, 5]),
+        ]:
+            with self.subTest(limit=limit, target=target):
+                kept = rank_and_select(routes, limit, preferred_hosts=target)
+                self.assertEqual(kept, [routes[i][0] for i in expected])
+        self.assertEqual(rank_and_select(routes[:3], 5), [ch for ch, _ in routes[:3]])
 
     def test_per_hop_latency_and_throughput_ranking(self):
         slow_throughput = Channel("CCTV1", "https://a.example/1")

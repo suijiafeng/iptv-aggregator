@@ -34,6 +34,16 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Ensure ffprobe is available for resolution detection
+        timeout-minutes: 2
+        continue-on-error: true
+        run: |
+          if ! command -v ffprobe >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffprobe -version
+
       - name: Fetch, check, and merge IPTV playlists
         env:
           ACCEPT_REDUCTION: ${{ github.event.inputs.accept_reduction }}
@@ -56,7 +66,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          for f in output/playlist.m3u output/playlist.txt output/stream_cache.json; do
+          for f in output/playlist.m3u output/playlist.txt output/stream_cache.json output/resolution_cache.json; do
             [ -f "$f" ] && git add -f "$f"
           done
           if git diff --cached --quiet; then

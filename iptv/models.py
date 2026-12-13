@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .resolution_probe import VideoInfo
 
 USER_AGENT = "Mozilla/5.0 (compatible; IPTV-Aggregator/1.0)"
 ATTR_RE = re.compile(r'([\w-]+)="([^"]*)"')
 QUALITY_SUFFIX_RE = re.compile(
-    r"(?:[\s\-_]*[\(\[（【]?\s*(8k|4k|uhd|fhd|1080p|1080i|720p|hd|蓝光|超高清|超清|高清)\s*[\)\]）】]?)\s*$",
+    r"(?:[\s\-_]*[\(\[（【]?\s*(8k|4k|uhd|fhd|1440p|1080p|1080i|720p|576[pi]|540p|480[pi]|360p|hd|蓝光|超高清|超清|高清)\s*[\)\]）】]?)\s*$",
     re.I,
 )
 
@@ -63,3 +67,6 @@ class CheckResult:
     stability_streak: int = 0
     playback_url: str = ""
     history: str = ""  # 按时间从旧到新，1 成功、0 失败
+    media_sample: bytes = field(default=b"", repr=False, compare=False)
+    video: VideoInfo | None = None
+    manifest_size: str = ""

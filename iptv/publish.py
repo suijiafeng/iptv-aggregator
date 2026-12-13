@@ -9,6 +9,7 @@ from .filters import FilterPolicy
 from .models import Channel
 from .parser import parse_playlist
 from .ranker import resolve_conflicting_tvg_ids
+from .resolution import report_coverage
 from .writer import write_outputs
 from .source_policy import (
     SUPPLEMENTAL_ATTR,
@@ -86,4 +87,5 @@ def publish(channels: list[Channel], config: dict, out_dir: Path, policy: Filter
         retention_baseline=baseline,
         group_country_defaults=config.get("group_country_defaults"),
     )
+    report_coverage(channels, alias_lookup)
     print(f"[DONE] 已生成:\n  - {out_dir / 'playlist.m3u'}\n  - {out_dir / 'playlist.txt'}")

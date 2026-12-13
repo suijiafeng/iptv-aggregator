@@ -123,23 +123,29 @@ def unify_channel_metadata(
             ch.extra_attrs["tvg-language"] = best_lang
 
 
-def _select_diverse_routes(ranked: list[tuple[float, Channel]], limit: int) -> list[Channel]:
-    """输入按基础分升序排列。同一主机内顺序不变，第 n 条累加 n-1 次惩罚。"""
+def _select_diverse_routes(
+    ranked: list[tuple[float, Channel]], limit: int, preferred_hosts: int,
+) -> list[Channel]:
+    """先选不同主机的最优线路，再按同主机递增惩罚补足剩余位置。"""
+    target = min(preferred_hosts, limit) if limit > 0 else preferred_hosts
+    primary: list[Channel] = []
     host_counts: dict[str, int] = {}
     adjusted: list[tuple[float, Channel]] = []
     for score, ch in ranked:
-        host = (urlsplit(ch.url).hostname or "").lower()
+        host = (urlsplit(ch.url).hostname or "").lower().rstrip(".")
         if host:
             count = host_counts.get(host, 0)
             score += count * SAME_HOST_PENALTY_MS
             host_counts[host] = count + 1
+            if count == 0 and len(primary) < target:
+                primary.append(ch)
+                continue
         adjusted.append((score, ch))
 
     # 调整后同分时保持原有综合排名。
     adjusted.sort(key=lambda item: item[0])
-    if limit > 0:
-        adjusted = adjusted[:limit]
-    return [ch for _, ch in adjusted]
+    routes = primary + [ch for _, ch in adjusted]
+    return routes[:limit] if limit > 0 else routes
 
 
 def rank_and_select(
@@ -149,6 +155,7 @@ def rank_and_select(
     canonical_names: dict[str, str] | None = None,
     prefer_ipv4: bool = True,
     *,
+    preferred_hosts: int = 3,
     report: FilterReport | None = None,
 ) -> list[Channel]:
     """综合画质、单跳延迟与实测吞吐排序，回填真实探测清晰度，统一元数据并按 Host 多样性截取最优前 N 条。"""
@@ -180,7 +187,7 @@ def rank_and_select(
             ranked.append((score[0], ch))
         all_group_channels = [ch for _, ch in ranked]
         unify_channel_metadata(all_group_channels, key, canonical_names=canonical_names)
-        routes = _select_diverse_routes(ranked, max_per_channel)
+        routes = _select_diverse_routes(ranked, max_per_channel, preferred_hosts)
         if report and len(routes) < len(ranked):
             kept_urls = {ch.url for ch in routes}
             for ch in all_group_channels:

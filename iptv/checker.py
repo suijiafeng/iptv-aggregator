@@ -6,7 +6,6 @@ import concurrent.futures
 import hashlib
 import json
 import shutil
-import subprocess
 import threading
 import time
 import urllib.error
@@ -22,49 +21,23 @@ from .media_http import (
     MEDIA_PROBE_BYTES, _calc_speed_kbps, _get_response_total_bytes,
     _is_audio_only_response, _is_audio_only_url, _is_html_error,
     _is_non_media_response, _is_static_vod_url, _open_with_range_fallback,
-    _quality_from_height, _quality_from_stream_inf,
+    _quality_from_stream_inf,
 )
 from .models import Channel, CheckResult
+from .resolution_probe import probe_video
 from .source_policy import normalize_excluded_hosts
 
-def probe_stream_with_ffprobe(url: str, timeout: float = 5.0) -> tuple[bool, str]:
-    """用 ffprobe 校验流是否包含真实视频轨并提取真实清晰度标签。返回 (has_video, quality)。"""
-    ffprobe_bin = shutil.which("ffprobe")
-    if not ffprobe_bin:
+
+def probe_stream_with_ffprobe(
+    url: str, timeout: float = 5.0, *, result: CheckResult | None = None,
+) -> tuple[bool, str]:
+    """严格模式保留原有返回格式，同时复用实测尺寸。"""
+    if not shutil.which("ffprobe"):
         return True, ""
-    rw_timeout_us = str(int(max(timeout, 1.0) * 1_000_000))
-    cmd = [
-        ffprobe_bin,
-        "-v",
-        "error",
-        "-rw_timeout",
-        rw_timeout_us,
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=width,height,codec_type",
-        "-of",
-        "json",
-        url,
-    ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout + 1.0,
-            check=False,
-        )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            return False, ""
-        payload = json.loads(proc.stdout)
-        streams = payload.get("streams") or []
-        if not streams:
-            return False, ""
-        height = int(streams[0].get("height") or 0)
-        return True, _quality_from_height(height)
-    except Exception:
-        return False, ""
+    info = probe_video(url, timeout)
+    if result is not None:
+        result.video = info
+    return (True, info.quality) if info else (False, "")
 
 
 def verify_with_ffprobe(
@@ -85,7 +58,7 @@ def verify_with_ffprobe(
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         probes = list(
             pool.map(
-                lambda item: probe_stream_with_ffprobe(item[1].playback_url or item[0].url, timeout),
+                lambda item: probe_stream_with_ffprobe(item[1].playback_url or item[0].url, timeout, result=item[1]),
                 candidates,
             )
         )
@@ -171,6 +144,7 @@ def check_stream(url: str, timeout: float, max_latency_ms: int) -> CheckResult:
                 "ok",
                 final_url=final_url,
                 content_hash=hashlib.sha1(chunk).hexdigest(),
+                media_sample=chunk,
                 speed_kbps=_calc_speed_kbps(len(chunk), read_seconds),
                 hops=1,
             )
@@ -238,6 +212,9 @@ def check_streams(
 
     cache: dict[str, dict[str, object]] = {} if no_cache else load_stream_cache(cache_path)
     dead_ttl = dead_cache_hours * 3600.0
+    resolution = config.get("resolution_detection", {})
+    reuse_samples = (isinstance(resolution, dict) and resolution.get("enabled", False)
+                     and resolution.get("reuse_media_samples", True))
     groups = candidate_groups(channels, alias_lookup, cache, dead_ttl, refresh_cache, report)
     total_to_check = sum(map(len, groups))
     skipped_dead = len(channels) - total_to_check
@@ -286,6 +263,8 @@ def check_streams(
         else:
             res = check_stream(ch.url, timeout, max_latency_ms)
 
+        if not reuse_samples:
+            res.media_sample = b""
         with host_locks_guard:
             if host:
                 if res.ok:

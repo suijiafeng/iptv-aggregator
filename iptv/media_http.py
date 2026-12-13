@@ -9,6 +9,7 @@ import urllib.parse
 import urllib.request
 
 from .models import USER_AGENT
+from .resolution_probe import quality_label
 
 AUDIO_EXT_RE = re.compile(r"\.(mp3|aac|ogg|flac|m4a|wav|opus|pls|wma)$", re.I)
 STATIC_VOD_EXT_RE = re.compile(r"\.(mp4|mkv|avi|mov|wmv|webm)$", re.I)
@@ -104,24 +105,12 @@ def _is_html_error(chunk: bytes) -> bool:
     return False
 
 
-def _quality_from_height(height: int) -> str:
-    if height >= 4320:
-        return "8K"
-    if height >= 2160:
-        return "4K"
-    if height >= 1080:
-        return "1080P"
-    if height >= 720:
-        return "720P"
-    return ""
-
-
 def _quality_from_stream_inf(line: str) -> str:
     """从 HLS #EXT-X-STREAM-INF 的 RESOLUTION 属性提取标准清晰度标签。"""
     m = HLS_RESOLUTION_RE.search(line)
     if not m:
         return ""
-    return _quality_from_height(int(m.group(2)))
+    return quality_label(int(m.group(2)))
 
 
 def _get_response_total_bytes(resp: object) -> int | None:

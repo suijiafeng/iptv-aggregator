@@ -14,6 +14,7 @@ QUALITY_PRIORITY: dict[str, int] = {
     "UHD": 5,
     "超高清": 5,
     "蓝光": 4,
+    "1440P": 4,
     "1080P": 3,
     "FHD": 3,
     "超清": 3,
@@ -21,13 +22,14 @@ QUALITY_PRIORITY: dict[str, int] = {
     "720P": 2,
     "HD": 2,
     "高清": 2,
+    "576P": 1, "576I": 1, "540P": 1, "480P": 1, "480I": 1, "360P": 1,
 }
 
 # 每高一级画质给予的等效延迟加分（毫秒）：避免高延迟“假高清”压倒极速流畅源
 QUALITY_LATENCY_BONUS_MS = 80.0
 IPV6_LITERAL_PENALTY_MS = 150.0
 # 估算带宽目标仅参与排序，不作为硬性淘汰条件。
-TARGET_KBPS = {0: 1600, 2: 3000, 3: 6000, 4: 10000, 5: 16000, 6: 32000}
+TARGET_KBPS = {0: 1600, 1: 1200, 2: 3000, 3: 6000, 4: 10000, 5: 16000, 6: 32000}
 
 
 def _is_ipv6_literal_url(url: str) -> bool:
